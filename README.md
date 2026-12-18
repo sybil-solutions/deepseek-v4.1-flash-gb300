@@ -89,9 +89,9 @@ All measurements use the unmodified official `DeepSeek-V4.1-Flash-1214` checkpoi
 | **Zero-Config Dynamic Cache `C=1` Creative Prose** (`local-ai-registry` 6-gate lab, `temp=0.8`) | — | **`172.6 tok/s`** (peaking **`197.3 tok/s` @ `99.69%` hot hit** after 10 s live adaptation) | **`+83.2%` vs static code map** |
 | **351.9K Cold Context Needle Prefill** (`local-ai-registry` lab) | — | **`76,490–92,593 tok/s`** (`3.8–4.6 s`, exact needle) | — |
 | **Solo `C=1` Code/Structured Decode** (`temp=0`, hot experts) | — | **`294–299 tok/s`** (`~11 ms/step`) | — |
-| **Sustained `C=196` Pure Decode** (`512 tok × 196` = `100,352` tok, `maxC=96`) | — | **`5,418` wall / `6,087` steady tok/s (`325.1K` / `365.2K` Decode TPM)** | **`31.1 tok/s`/user @ 196** |
-| **High-Concurrency Warm Workload (`C=196`, 400 reqs)** | `925K` Blended / `21.4K` Decode TPM (`190.3 s` TTFT p50) | **`4.84M` Blended / `104.0K` Decode TPM** (`6.57 s` min TTFT p50) | **`5.23×` Blend / `4.85×` Dec / `29×` TTFT** |
-| **True 0%-Cache Cold Prefill (`C=196`)** | `710K` Uncached TPM | **`2.48M` Uncached TPM** (`41.3K tok/s`) | **`3.49×`** |
+| **Sustained `C=196` Pure Decode** (`512 tok × 196` = `100,352` tok, Presence Dynamic Cache) | — | **`5,977` wall / `6,756` steady tok/s (`358.6K` / `405.3K` Decode TPM)** | **`34.5 tok/s`/user @ 196** |
+| **High-Concurrency Warm Workload (`C=196`, 400 reqs)** | `925K` Blended / `21.4K` Decode TPM (`190.3 s` TTFT p50) | **`5.17M` Blended / `106.7K` Decode TPM** (`6.57 s` min TTFT p50) | **`5.59×` Blend / `4.98×` Dec / `29×` TTFT** |
+| **True 0%-Cache Cold Prefill (`C=196`)** | `710K` Uncached TPM | **`2.80M` Uncached TPM** (`46.7K tok/s`) | **`3.95×`** |
 
 > **Registry Recipe:** See [`sybil-solutions/local-ai-registry#734`](https://github.com/sybil-solutions/local-ai-registry/pull/734) for the 6-gate attested `local-ai-registry` entry (`dgx-station-gb300-252gb`).
 
