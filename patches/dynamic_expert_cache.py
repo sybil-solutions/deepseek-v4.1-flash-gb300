@@ -89,11 +89,12 @@ class DynamicExpertCacheManager:
         self.num_experts = num_experts
         is_cuda = device.type == "cuda"
 
-        # Single contiguous GPU counter buffer [L, E+1] (index 0 = -1 sentinel, e+1 = orig expert e)
-        self.counts_gpu = torch.zeros((num_layers, num_experts + 1), dtype=torch.int32, device=device)
+        # Contiguous GPU counter buffers [2, L, E+1]: [0]=decode (M<=1176), [1]=prefill (M>1176)
+        # Index 0 = -1 sentinel, e+1 = original expert ID e. Static-shape & CUDA-graph safe!
+        self.counts_gpu = torch.zeros((2, num_layers, num_experts + 1), dtype=torch.int32, device=device)
         self.ones_buf = torch.ones(262144, dtype=torch.int32, device=device)
         self.counts_cpu_pinned = torch.zeros(
-            (num_layers, num_experts + 1), dtype=torch.int32, device="cpu", pin_memory=is_cuda
+            (2, num_layers, num_experts + 1), dtype=torch.int32, device="cpu", pin_memory=is_cuda
         )
         # 8-slot ring buffer of pinned inv_perm tables [8, L, E+1] so async H2D copies never race
         self.inv_ring_slots = 8
@@ -141,8 +142,9 @@ class DynamicExpertCacheManager:
             inv[orig_e + 1] = slot
         self.inv_perm[lidx] = inv
 
-        # Attach live GPU counter slice directly onto hc for 1-line access in wrapped_apply
-        hc.live_counts = self.counts_gpu[lidx]
+        # Attach live GPU counter slices directly onto hc for 1-line access in wrapped_apply
+        hc.live_counts = self.counts_gpu[0, lidx]
+        hc.live_counts_prefill = self.counts_gpu[1, lidx]
 
         # Build zero-copy pinned CPU tensor views directly into arena.cpu_buf (cold_cpu_pack)
         # so swaps use Hardware Copy Engine cudaMemcpyAsync (370.6 GB/s) and stay coherent with UVA!
@@ -166,9 +168,11 @@ class DynamicExpertCacheManager:
             self.tmp_w2 = torch.empty_like(hc.w2_hot[0])
             self.tmp_w2s = torch.empty_like(hc.w2s_hot[0])
 
-    def record_routes_gpu(self, hc: Any, idx_plus_one: torch.Tensor) -> None:
+    def record_routes_gpu(
+        self, hc: Any, idx_plus_one: torch.Tensor, is_decode: bool = True
+    ) -> None:
         """CUDA-graph-safe GPU expert routing counter (called inside wrapped_apply)."""
-        counts = getattr(hc, "live_counts", None)
+        counts = getattr(hc, "live_counts" if is_decode else "live_counts_prefill", None)
         if counts is None:
             return
         flat = idx_plus_one.reshape(-1)
@@ -179,9 +183,10 @@ class DynamicExpertCacheManager:
             counts.index_add_(0, flat, torch.ones(n, dtype=torch.int32, device=flat.device))
 
     def _process_snapshot(self) -> None:
-        """Update EMAs from completed pinned snapshot and compute beneficial swaps (CPU-only)."""
+        """Update decode-weighted EMAs from completed pinned snapshot and queue beneficial swaps."""
         self.snap_count += 1
-        delta_all = self.counts_cpu_pinned[:, 1:].float()  # [L, E]
+        dec_all = self.counts_cpu_pinned[0, :, 1:].float()  # [L, E] decode routes (M <= 1176)
+        pre_all = self.counts_cpu_pinned[1, :, 1:].float()  # [L, E] prefill routes (M > 1176)
         total_routes = 0.0
         hot_routes = 0.0
         candidates: list[tuple[float, int, int, int, int, int]] = []
@@ -195,23 +200,41 @@ class DynamicExpertCacheManager:
             C = hc.num_cold
             if K <= 0 or C <= 0:
                 continue
-            d = delta_all[lidx]
-            d_sum = float(d.sum().item())
-            if d_sum <= 0.0:
+            d_dec = dec_all[lidx]
+            d_pre = pre_all[lidx]
+            dec_sum = float(d_dec.sum().item())
+            pre_sum = float(d_pre.sum().item())
+            if dec_sum <= 0.0 and pre_sum <= 0.0:
                 continue
             order = self.perm[lidx]
             hot_ids = order[:K]
             cold_ids = order[K:]
 
-            # Measure live HBM hot-hit rate on this window before swapping
-            hot_sum = float(d[hot_ids].sum().item())
-            total_routes += d_sum
-            hot_routes += hot_sum
+            # Measure live HBM hot-hit rate (prefer decode hit rate when decode is active)
+            if dec_sum > 0.0:
+                total_routes += dec_sum
+                hot_routes += float(d_dec[hot_ids].sum().item())
+            else:
+                total_routes += pre_sum
+                hot_routes += float(d_pre[hot_ids].sum().item())
 
-            # Scale-invariant update so both huge prefills and steady decode smoothly steer EMA
-            w = min(1.0, d_sum / 256.0)
-            norm_d = d / d_sum
-            self.ema[lidx].mul_(decay).add_(norm_d, alpha=(1.0 - decay) * w)
+            # Sub-linear log1p weighting minimizes distinct cold experts touched per decode step
+            # (an expert hit 100x in 1 batch costs the same C2C DMA as 1x!) while still letting
+            # a cold-start prefill warm the domain immediately before decode starts.
+            comb = torch.zeros_like(d_dec)
+            if dec_sum > 0.0:
+                ld = torch.log1p(d_dec)
+                ld_s = float(ld.sum().item())
+                if ld_s > 0.0:
+                    comb.add_(ld / ld_s, alpha=0.85 if pre_sum > 0.0 else 1.0)
+            if pre_sum > 0.0:
+                lp = torch.log1p(d_pre)
+                lp_s = float(lp.sum().item())
+                if lp_s > 0.0:
+                    comb.add_(lp / lp_s, alpha=0.15 if dec_sum > 0.0 else 1.0)
+
+            w = min(1.0, (dec_sum + 0.25 * pre_sum) / 128.0)
+            self.ema[lidx].mul_(decay).add_(comb, alpha=(1.0 - decay) * w)
 
             ema_l = self.ema[lidx]
             cd_l = self.last_swap_snap[lidx]

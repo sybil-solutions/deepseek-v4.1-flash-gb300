@@ -303,6 +303,7 @@ class HotColdLayerState:
     pack_spans: tuple[tuple[int, int], tuple[int, int], tuple[int, int], tuple[int, int]] | None = None
     sparse_dma: _SparseLayerDma | None = None
     live_counts: torch.Tensor | None = None
+    live_counts_prefill: torch.Tensor | None = None
 
 
 class _PrefillDmaDoubleBuffer:
@@ -1264,12 +1265,13 @@ def install() -> bool:
             )
 
         topk_ids_i32 = topk_ids.to(dtype=torch.int32)
+        M_route = topk_ids_i32.size(0)
         if hc.inv_perm_padded.shape[0] == NUM_EXPERTS + 1:
             idx_plus_one = topk_ids_i32.clamp(-1, NUM_EXPERTS - 1).to(torch.long) + 1
             mapped_ids = hc.inv_perm_padded[idx_plus_one].to(topk_ids_i32.dtype)
             dyn_mgr = dyn_box["mgr"]
             if dyn_mgr is not None and hc.live_counts is not None:
-                dyn_mgr.record_routes_gpu(hc, idx_plus_one)
+                dyn_mgr.record_routes_gpu(hc, idx_plus_one, is_decode=(M_route <= 1176))
         else:
             mapped_ids = remap_topk_ids(topk_ids_i32, hc.inv_perm_padded)
         topk = mapped_ids.size(-1)
