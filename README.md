@@ -85,12 +85,13 @@ All measurements use the unmodified official `DeepSeek-V4.1-Flash-1214` checkpoi
 
 | Benchmark / Regime | Baseline (Stock vLLM 0.35.0 UVA) | Optimized GB300 Stack | Gain |
 |---|---:|---:|---:|
-| **KV Pool Capacity (`fp8_ds_mla`, 512K ctx)** | `8.58M` tok (`16.4×`) | **`33.8M` tok (`64.4×`)** | **`3.93×`** |
-| **351.9K Cold Context Needle Prefill** (`local-ai-registry` lab) | — | **`92,593 tok/s`** (`3.8 s`, exact needle) | — |
-| **Solo `C=1` Code/Structured Decode** (`temp=0`, hot experts) | — | **`294–297 tok/s`** (`~11 ms/step`) | — |
-| **High-Concurrency Warm Workload (`C=196`, 400 reqs)** | `925K` Blended / `21.4K` Decode TPM (`190.3 s` TTFT p50) | **`4.23M` Blended / `90.7K` Decode TPM (`6.57 s` TTFT p50)** | **`4.57×` Blend / `4.23×` Dec / `29×` TTFT** |
-| **Peak High-Concurrency Pure Decode** (`C >= 100`, Sparse Batch DMA) | — | **`3,359 tok/s`** (`201.5K` Decode TPM) | — |
-| **True 0%-Cache Cold Prefill (`C=196`)** | `710K` Uncached TPM | **`2.36M` Uncached TPM** (`39.4K tok/s`) | **`3.33×`** |
+| **KV Pool Capacity (`fp8_ds_mla`, 512K ctx)** | `8.58M` tok (`16.4×`) | **`33.8M–83.2M` tok (`64.4×–158.7×`)** | **`3.93×–9.68×`** |
+| **Zero-Config Dynamic Cache `C=1` Creative Prose** (`local-ai-registry` 6-gate lab, `temp=0.8`) | — | **`172.6 tok/s`** (peaking **`197.3 tok/s` @ `99.69%` hot hit** after 10 s live adaptation) | **`+83.2%` vs static code map** |
+| **351.9K Cold Context Needle Prefill** (`local-ai-registry` lab) | — | **`76,490–92,593 tok/s`** (`3.8–4.6 s`, exact needle) | — |
+| **Solo `C=1` Code/Structured Decode** (`temp=0`, hot experts) | — | **`294–299 tok/s`** (`~11 ms/step`) | — |
+| **Sustained `C=196` Pure Decode** (`512 tok × 196` = `100,352` tok, `maxC=96`) | — | **`5,418` wall / `6,087` steady tok/s (`325.1K` / `365.2K` Decode TPM)** | **`31.1 tok/s`/user @ 196** |
+| **High-Concurrency Warm Workload (`C=196`, 400 reqs)** | `925K` Blended / `21.4K` Decode TPM (`190.3 s` TTFT p50) | **`4.84M` Blended / `104.0K` Decode TPM** (`6.57 s` min TTFT p50) | **`5.23×` Blend / `4.85×` Dec / `29×` TTFT** |
+| **True 0%-Cache Cold Prefill (`C=196`)** | `710K` Uncached TPM | **`2.48M` Uncached TPM** (`41.3K tok/s`) | **`3.49×`** |
 
 > **Registry Recipe:** See [`sybil-solutions/local-ai-registry#734`](https://github.com/sybil-solutions/local-ai-registry/pull/734) for the 6-gate attested `local-ai-registry` entry (`dgx-station-gb300-252gb`).
 
