@@ -1,0 +1,8 @@
+__pycache__/
+*.py[cod]
+*.so
+*.log
+.DS_Store
+.env
+secrets/
+results/
