@@ -1,6 +1,10 @@
 # DeepSeek-V4.1-Flash-1214 (512K Context) on 1× NVIDIA DGX Station GB300
 
-Run the unmodified **510.3 GB** [`deepseek-ai/DeepSeek-V4.1-Flash-1214`](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1214) FP8/MXFP4 checkpoint at **full 512K context (`--max-model-len 524288`)** and **up to 196 concurrent sequences** on a single **NVIDIA DGX Station GB300** (`252 GB HBM3e + 496 GB coherent Grace LPDDR5X`) using upstream **`vllm/vllm-openai:v0.35.0`** (`linux/arm64`) — **no custom Docker image build, no weight re-quantization, and no offline expert-profiling files required**.
+Run the unmodified **510.3 GB** [`deepseek-ai/DeepSeek-V4.1-Flash-1214`](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1214) FP8/MXFP4 checkpoint at **full 512K context (`--max-model-len 524288`)** on a single **NVIDIA DGX Station GB300** (`252 GB HBM3e + 496 GB coherent Grace LPDDR5X`) using upstream **`vllm/vllm-openai:v0.35.0`** (`linux/arm64`) — **no custom Docker image build, no weight re-quantization, and no offline expert-profiling files required**.
+
+Supports two zero-config **`100%` lossless FP8** serving profiles via `SERVE_MODE`:
+- **`SERVE_MODE=agent` (default):** Interactive & 512K multi-agent serving (`DSpark k=5`, `C=1..196`, Two-Tier HBM3e + Grace LPDDR5X FP8 KV up to **`33.8M–83.2M` MLA tokens = `64.4×–158.7×` @ 512K**).
+- **`SERVE_MODE=throughput`:** Maximum lossless FP8 high-concurrency batch/decode throughput (`k=0`, ALL-HBM3e FP8 KV `12.76M–14.5M` tokens, `C` up to `5,632–6,144`, `0` preemptions — up to **`38,662 tok/s` (`2,319,696` TPM) server peak** and **`34,326 tok/s` (`2,059,561` TPM) steady** on **1× desktop GB300**!).
 
 ---
 
@@ -13,7 +17,10 @@ Run the unmodified **510.3 GB** [`deepseek-ai/DeepSeek-V4.1-Flash-1214`](https:/
   1. **Zero-Config Dynamic Hot/Cold Expert Cache ([`patches/dynamic_expert_cache.py`](patches/dynamic_expert_cache.py)):** Starts with a uniform split (`268` hot HBM3e / `116` cold Grace LPDDR5X per layer) with **zero pre-fed JSON**, counts live routing on GPU inside captured CUDA graphs (`~2 µs/layer`), and swaps hot↔cold experts **in-place** over the `370.6 GB/s` NVLink-C2C Copy Engine (`~105 µs/expert`) without ever recapturing CUDA graphs or restarting the server. Automatically adapts within seconds whether you run coding, prose, math, reasoning, or tool-calling workloads.
   2. **Single Contiguous Pinned Node-0 Arena + ALL-40L Copy-Engine DMA Prefetch ([`patches/hot_cold_uva_moe.py`](patches/hot_cold_uva_moe.py)):** Packs all cold experts into one 4 KiB-aligned pinned Node-0 buffer (eliminating ~65 GiB of PyTorch allocator overhead) and overlaps cold-expert `cudaMemcpyAsync` H2D transfers (`370.6 GB/s`) with 144-SM Hot-HBM TRT-LLM MoE compute.
   3. **Two-Tier HBM3e + Grace LPDDR5X FP8 MLA KV Cache ([`patches/lpddr_mla_kv.py`](patches/lpddr_mla_kv.py)):** Keeps the 4 compact dense MXFP4 Lightning Indexer K layers in HBM3e (`22.5 KiB/block`) while tiering compressed FP8 MLA KV, candidate indexers, and SWA into Node-0 pinned UVA LPDDR5X (`165 GB` budget → **33.8M KV tokens**, **64.4× 512K contexts**, **zero Node-1 HBM spillover**).
-  4. **Optional CUDA 13.2 Sparse Batch DMA ([`patches/sparse_batch_dma.cu`](patches/sparse_batch_dma.cu)):** For high-concurrency serving (`C >= 16` / `M >= 96`), coalesces only the *active* cold experts per layer into a single `cudaMemcpyBatchAsync` while preserving monolithic zero-CPU-sync FULL CUDA graphs for low concurrency (`C = 1..8`).
+  4. **CUDA 13.2 Sparse Batch DMA + 32-CTA `FusedRemap` + 128-bit `FusedAdd3` ([`patches/sparse_batch_dma.cu`](patches/sparse_batch_dma.cu)):**
+     - **40/40 Wrap-Around Ping-Pong Predictive Prefetch (`Pred-Mode1`):** Predicts active cold experts across layers (`L → L+1`, including `L39 → L0` wrap-around) in both captured CUDA graphs and eager mixed admission (`~88%` recall, `0.31 ms` exposed DMA across 40 layers!), coalescing only active experts via `cudaMemcpyBatchAsync`.
+     - **32-CTA `FusedRemap`:** Single-launch self-resetting static device scratch (`atomicExch` L2-coherent) fusing routing remap + distinct expert presence + 256-bit coherent cold bitmask publish (`4.2×–5.6×` faster than single-CTA: `0.365 ms` for 40 layers @ `M=5,632`, `100%` bit-exact).
+     - **128-bit Vectorized `FusedAdd3` + Deferred Shared-Expert Overlap:** Runs `shared_experts` on the main stream while the Copy Engine transfers cold experts, then fuses `hot + cold + shared` in one HBM-bandwidth-bound BF16 pass (`1.47 ms` @ `M=5,632` = `100%` of `6.25 TB/s` ceiling, `0.0` max diff).
 
 ---
 
@@ -58,10 +65,19 @@ This compiles [`patches/sparse_batch_dma.cu`](patches/sparse_batch_dma.cu) → `
 
 ### 3. Launch the Server (Zero-Config Dynamic Expert Cache)
 
+**512K Agent / Interactive Mode (`SERVE_MODE=agent`, default — DSpark `k=5`, 2-tier HBM3e/Grace KV):**
 ```bash
 # If using rootless Docker:
 export DOCKER_CONTEXT=rootless
 
+MODEL_DIR=/path/to/DeepSeek-V4.1-Flash-1214 \
+HOST_PORT=18080 \
+./scripts/serve.sh
+```
+
+**Max-Throughput High-Concurrency Mode (`SERVE_MODE=throughput` — `k=0`, ALL-HBM3e FP8 KV, `C=5,632`):**
+```bash
+SERVE_MODE=throughput \
 MODEL_DIR=/path/to/DeepSeek-V4.1-Flash-1214 \
 HOST_PORT=18080 \
 ./scripts/serve.sh
@@ -79,19 +95,21 @@ Runs 5 checks against the live endpoint: `/health`, `chat`, `reasoning`, `tool c
 
 ---
 
-## Measured Performance (1× NVIDIA DGX Station GB300, 512K Context)
+## Measured Performance (1× NVIDIA DGX Station GB300, `100%` Lossless FP8, 512K Context)
 
-All measurements use the unmodified official `DeepSeek-V4.1-Flash-1214` checkpoint (`fp8_ds_mla` KV, DSpark `k=5`, `0.00%` error rate, `0` preemptions, loopback OpenAI API):
+All measurements use the unmodified official `DeepSeek-V4.1-Flash-1214` checkpoint (`fp8_ds_mla` KV, `0.00%` error rate, **`0` preemptions**, loopback OpenAI API, stock `1,300 W` TDP):
 
-| Benchmark / Regime | Baseline (Stock vLLM 0.35.0 UVA) | Optimized GB300 Stack | Gain |
+| Benchmark / Regime | Baseline (Stock vLLM 0.35.0 UVA) | Optimized GB300 Stack (`v4c`) | Gain |
 |---|---:|---:|---:|
+| **Max-Throughput `C=6,144` Pure Decode (`k=0`, ALL-HBM3e FP8 KV, `0` preempts)** | — | **`38,662 tok/s` (`2,319.7K` TPM) peak · `34,326 tok/s` (`2,059.6K` TPM) steady · `25,797 tok/s` (`1,547.8K` TPM) wall** | **`>2.31M` peak / `>2.05M` steady TPM on 1× GPU** |
+| **Max-Throughput `C=5,632` Pure Decode (`k=0`, ALL-HBM3e FP8 KV, `0` preempts)** | — | **`37,732 tok/s` (`2,263.9K` TPM) peak · `33,717 tok/s` (`2,023.0K` TPM) steady · `26,051 tok/s` (`1,563.1K` TPM) wall** | **`2.88M` tokens in `110.7 s`, `0` preempts** |
 | **KV Pool Capacity (`fp8_ds_mla`, 512K ctx)** | `8.58M` tok (`16.4×`) | **`33.8M–83.2M` tok (`64.4×–158.7×`)** | **`3.93×–9.68×`** |
 | **Zero-Config Dynamic Cache `C=1` Creative Prose** (`local-ai-registry` 6-gate lab, `temp=0.8`) | — | **`172.6 tok/s`** (peaking **`197.3 tok/s` @ `99.69%` hot hit** after 10 s live adaptation) | **`+83.2%` vs static code map** |
 | **351.9K Cold Context Needle Prefill** (`local-ai-registry` lab) | — | **`76,490–92,593 tok/s`** (`3.8–4.6 s`, exact needle) | — |
-| **Solo `C=1` Code/Structured Decode** (`temp=0`, hot experts) | — | **`294–299 tok/s`** (`~11 ms/step`) | — |
-| **Sustained `C=196` Pure Decode** (`512 tok × 196` = `100,352` tok, Presence Dynamic Cache) | — | **`5,977` wall / `6,756` steady tok/s (`358.6K` / `405.3K` Decode TPM)** | **`34.5 tok/s`/user @ 196** |
-| **High-Concurrency Warm Workload (`C=196`, 400 reqs)** | `925K` Blended / `21.4K` Decode TPM (`190.3 s` TTFT p50) | **`5.17M` Blended / `106.7K` Decode TPM** (`6.57 s` min TTFT p50) | **`5.59×` Blend / `4.98×` Dec / `29×` TTFT** |
-| **True 0%-Cache Cold Prefill (`C=196`)** | `710K` Uncached TPM | **`2.80M` Uncached TPM** (`46.7K tok/s`) | **`3.95×`** |
+| **Solo `C=1` Code/Structured Decode** (`temp=0`, DSpark `k=5`) | — | **`294–299 tok/s`** (`~11 ms/step`) | — |
+| **Sustained `C=196` Pure Decode** (`512 tok × 196`, ALL-HBM3e vs UVA-KV, DSpark `k=5`) | — | **`8,570 tok/s` (`514.2K` TPM) ALL-HBM3e · `6,027` wall / `6,804` steady (`361.6K` / `408.3K` TPM) UVA-KV** | **`34.7–43.7 tok/s`/user @ 196** |
+| **High-Concurrency Warm Workload (`C=196`, 400 reqs, DSpark `k=5`)** | `925K` Blended / `21.4K` Decode TPM (`190.3 s` TTFT p50) | **`5.46M` Blended / `107.1K` Decode TPM** (`6.57 s` min TTFT p50) | **`5.91×` Blend / `4.99×` Dec / `29×` TTFT** |
+| **True 0%-Cache Cold Prefill (`C=196`, DSpark `k=5`)** | `710K` Uncached TPM | **`2.80M` Uncached TPM** (`46.7K tok/s`) | **`3.95×`** |
 
 > **Registry Recipe:** See [`sybil-solutions/local-ai-registry#734`](https://github.com/sybil-solutions/local-ai-registry/pull/734) for the 6-gate attested `local-ai-registry` entry (`dgx-station-gb300-252gb`).
 

@@ -43,6 +43,9 @@ class DynamicCacheConfig:
     fast_start_swaps_per_step: int = 64
     cooldown_snaps: int = 2
     log_interval_swaps: int = 64
+    seed_prior: float = 0.0
+    mode: str = "routes"  # "routes" (log1p route counts) or "presence" (per-step binary steps_touched)
+    ignore_prefill: bool = False
 
     @classmethod
     def from_env(cls) -> "DynamicCacheConfig":
@@ -61,6 +64,9 @@ class DynamicCacheConfig:
             max_swaps_per_step=int(os.environ.get("DSV41_DYNAMIC_MAX_SWAPS_PER_STEP", "16")),
             fast_start_swaps_per_step=int(os.environ.get("DSV41_DYNAMIC_FAST_SWAPS_PER_STEP", "64")),
             cooldown_snaps=int(os.environ.get("DSV41_DYNAMIC_COOLDOWN_SNAPS", "2")),
+            seed_prior=float(os.environ.get("DSV41_DYNAMIC_SEED_PRIOR", "0.0")),
+            mode=os.environ.get("DSV41_DYNAMIC_MODE", "routes").strip().lower(),
+            ignore_prefill=os.environ.get("DSV41_DYNAMIC_IGNORE_PREFILL", "0").strip() == "1",
         )
 
 
@@ -89,9 +95,10 @@ class DynamicExpertCacheManager:
         self.num_experts = num_experts
         is_cuda = device.type == "cuda"
 
-        # Contiguous GPU counter buffers [2, L, E+1]: [0]=decode (M<=1176), [1]=prefill (M>1176)
+        # Contiguous GPU counter buffers [2, L, E+1]: [0]=decode (M<=1600), [1]=prefill (M>1600)
         # Index 0 = -1 sentinel, e+1 = original expert ID e. Static-shape & CUDA-graph safe!
         self.counts_gpu = torch.zeros((2, num_layers, num_experts + 1), dtype=torch.int32, device=device)
+        self.step_scratch_gpu = torch.zeros((num_layers, num_experts + 1), dtype=torch.int32, device=device)
         self.ones_buf = torch.ones(262144, dtype=torch.int32, device=device)
         self.counts_cpu_pinned = torch.zeros(
             (2, num_layers, num_experts + 1), dtype=torch.int32, device="cpu", pin_memory=is_cuda
@@ -130,6 +137,16 @@ class DynamicExpertCacheManager:
         self.total_swaps = 0
         self._last_logged_swaps = 0
         self._last_hit_rate = 0.0
+        # Optional lossless-archive re-packer when paired with 3-bit / 2-bit cold transport
+        self.comp_pack_fn: Any | None = None
+        self.comp_n2c_arr: Any | None = None
+        # Optional callback(layer_idx) to invalidate predictive DMA history after a swap
+        self.on_layer_swapped: Any | None = None
+
+    def set_cold_compressor(self, pack_fn: Any, n2c_arr: Any) -> None:
+        """Enable lossless-archive re-packing of evicted cold experts for 3-bit / 2-bit transport."""
+        self.comp_pack_fn = pack_fn
+        self.comp_n2c_arr = n2c_arr
 
     def register_layer(self, hc: Any, hot_ids: list[int], cold_ids: list[int]) -> None:
         """Bind a HotColdLayerState to the dynamic manager and build its pinned CPU views."""
@@ -141,10 +158,13 @@ class DynamicExpertCacheManager:
         for slot, orig_e in enumerate(order):
             inv[orig_e + 1] = slot
         self.inv_perm[lidx] = inv
+        if self.cfg.seed_prior > 0.0 and hot_ids:
+            self.ema[lidx, hot_ids] = self.cfg.seed_prior
 
         # Attach live GPU counter slices directly onto hc for 1-line access in wrapped_apply
         hc.live_counts = self.counts_gpu[0, lidx]
         hc.live_counts_prefill = self.counts_gpu[1, lidx]
+        hc.live_step_scratch = self.step_scratch_gpu[lidx]
 
         # Build zero-copy pinned CPU tensor views directly into arena.cpu_buf (cold_cpu_pack)
         # so swaps use Hardware Copy Engine cudaMemcpyAsync (370.6 GB/s) and stay coherent with UVA!
@@ -171,11 +191,22 @@ class DynamicExpertCacheManager:
     def record_routes_gpu(
         self, hc: Any, idx_plus_one: torch.Tensor, is_decode: bool = True
     ) -> None:
-        """CUDA-graph-safe GPU expert routing counter (called inside wrapped_apply)."""
+        """CUDA-graph-safe GPU expert routing counter (called inside wrapped_apply).
+
+        In `presence` mode, records per-step binary distinct touches (`steps_touched`)
+        so sparse DMA transfer probability P(expert touched) is optimized directly!
+        """
         counts = getattr(hc, "live_counts" if is_decode else "live_counts_prefill", None)
         if counts is None:
             return
         flat = idx_plus_one.reshape(-1)
+        if self.cfg.mode == "presence":
+            scratch = getattr(hc, "live_step_scratch", None)
+            if scratch is not None:
+                scratch.zero_()
+                scratch.index_fill_(0, flat, 1)
+                counts.add_(scratch)
+                return
         n = flat.numel()
         if n <= self.ones_buf.numel():
             counts.index_add_(0, flat, self.ones_buf[:n])
@@ -206,6 +237,10 @@ class DynamicExpertCacheManager:
             pre_sum = float(d_pre.sum().item())
             if dec_sum <= 0.0 and pre_sum <= 0.0:
                 continue
+            if self.cfg.ignore_prefill and dec_sum <= 0.0:
+                continue
+            if self.cfg.ignore_prefill:
+                pre_sum = 0.0
             order = self.perm[lidx]
             hot_ids = order[:K]
             cold_ids = order[K:]
@@ -218,17 +253,16 @@ class DynamicExpertCacheManager:
                 total_routes += pre_sum
                 hot_routes += float(d_pre[hot_ids].sum().item())
 
-            # Sub-linear log1p weighting minimizes distinct cold experts touched per decode step
-            # (an expert hit 100x in 1 batch costs the same C2C DMA as 1x!) while still letting
-            # a cold-start prefill warm the domain immediately before decode starts.
+            # In `presence` mode, d_dec/d_pre are ALREADY per-step distinct expert touches!
+            # In `routes` mode, log1p approximates distinct presence from raw route counts.
             comb = torch.zeros_like(d_dec)
             if dec_sum > 0.0:
-                ld = torch.log1p(d_dec)
+                ld = d_dec if self.cfg.mode == "presence" else torch.log1p(d_dec)
                 ld_s = float(ld.sum().item())
                 if ld_s > 0.0:
                     comb.add_(ld / ld_s, alpha=0.85 if pre_sum > 0.0 else 1.0)
             if pre_sum > 0.0:
-                lp = torch.log1p(d_pre)
+                lp = d_pre if self.cfg.mode == "presence" else torch.log1p(d_pre)
                 lp_s = float(lp.sum().item())
                 if lp_s > 0.0:
                     comb.add_(lp / lp_s, alpha=0.15 if dec_sum > 0.0 else 1.0)
@@ -266,9 +300,10 @@ class DynamicExpertCacheManager:
         if total_routes > 0.0:
             self._last_hit_rate = 100.0 * hot_routes / total_routes
 
-        if candidates:
-            candidates.sort(key=lambda x: x[0], reverse=True)
-            self.pending_swaps = candidates
+        candidates.sort(key=lambda x: x[0], reverse=True)
+        # Always replace pending_swaps (even when empty) so stale swaps from an earlier
+        # window never linger after the distribution shifts.
+        self.pending_swaps = candidates
 
     def _swap_opt_slot(self, hot_t: torch.Tensor | None, cold_t: torch.Tensor | None, hi: int, cj: int) -> None:
         if hot_t is None or cold_t is None:
@@ -290,6 +325,7 @@ class DynamicExpertCacheManager:
 
         swapped = 0
         dirty_layers: set[int] = set()
+        repack_jobs: list[tuple[Any, int]] = []
         remaining: list[tuple[float, int, int, int, int, int]] = []
 
         for item in self.pending_swaps:
@@ -300,8 +336,13 @@ class DynamicExpertCacheManager:
             hc = self.layers[lidx]
             K = hc.num_hot
             order = self.perm[lidx]
-            # Validate slot identities (in case an earlier swap changed the table)
+            # Validate slot identities AND revalidate live EMA hysteresis before swapping
             if order[hi] != expected_he or order[K + cj] != expected_ce:
+                continue
+            ema_l = self.ema[lidx]
+            h_cur = float(ema_l[expected_he].item())
+            c_cur = float(ema_l[expected_ce].item())
+            if c_cur <= max(self.cfg.min_cold_ema, h_cur * self.cfg.hysteresis):
                 continue
 
             cw1_cpu, cw1s_cpu, cw2_cpu, cw2s_cpu = self.cold_cpu_views[lidx]
@@ -339,6 +380,8 @@ class DynamicExpertCacheManager:
             self.last_swap_snap[lidx, expected_ce] = self.snap_count
             self.last_swap_snap[lidx, expected_he] = self.snap_count
             dirty_layers.add(lidx)
+            if self.comp_pack_fn is not None and hc.comp_w1_cpu is not None and hc.comp_w2_cpu is not None:
+                repack_jobs.append((hc, cj))
             swapped += 1
 
         self.pending_swaps = remaining
@@ -350,6 +393,31 @@ class DynamicExpertCacheManager:
                 row = self.inv_ring_pinned[ring_slot, lidx]
                 row.copy_(torch.tensor(self.inv_perm[lidx], dtype=torch.int32))
                 hc.inv_perm_padded.copy_(row, non_blocking=True)
+                if self.on_layer_swapped is not None:
+                    self.on_layer_swapped(lidx)
+
+            if repack_jobs and self.comp_pack_fn is not None and self.comp_n2c_arr is not None:
+                if is_cuda and main_s is not None:
+                    main_s.synchronize()
+                n2c_ptr = self.comp_n2c_arr.ctypes.data
+                for hc_r, cj_r in repack_jobs:
+                    pk_r = hc_r.cold_cpu_pack
+                    sp_r = hc_r.sparse_dma
+                    if pk_r is None or sp_r is None or hc_r.pack_spans is None:
+                        continue
+                    (w1_s, _), _, (w2_s, _), _ = hc_r.pack_spans
+                    self.comp_pack_fn(
+                        pk_r.data_ptr() + w1_s + cj_r * sp_r.stride_w1,
+                        hc_r.comp_w1_cpu.data_ptr() + cj_r * hc_r.comp_stride_w1,
+                        sp_r.stride_w1,
+                        n2c_ptr,
+                    )
+                    self.comp_pack_fn(
+                        pk_r.data_ptr() + w2_s + cj_r * sp_r.stride_w2,
+                        hc_r.comp_w2_cpu.data_ptr() + cj_r * hc_r.comp_stride_w2,
+                        sp_r.stride_w2,
+                        n2c_ptr,
+                    )
 
             self.total_swaps += swapped
             if self.total_swaps - self._last_logged_swaps >= self.cfg.log_interval_swaps:

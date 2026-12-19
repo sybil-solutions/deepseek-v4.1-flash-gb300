@@ -82,7 +82,187 @@ def _load_sparse_dma_lib(lib_path: str) -> ctypes.CDLL:
         ctypes.c_void_p,
     ]
     lib.sparse_dma_wait_and_launch.restype = ctypes.c_int
+    if hasattr(lib, "sparse_dma_wait_and_launch_layer"):
+        lib.sparse_dma_wait_and_launch_layer.argtypes = [ctypes.c_int] + list(
+            lib.sparse_dma_wait_and_launch.argtypes
+        )
+        lib.sparse_dma_wait_and_launch_layer.restype = ctypes.c_int
+    if hasattr(lib, "sparse_ctx_create"):
+        lib.sparse_ctx_create.argtypes = [
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_int,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_size_t,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_size_t,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_size_t,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_size_t,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+        ]
+        lib.sparse_ctx_create.restype = ctypes.c_void_p
+        lib.sparse_ctx_wait_and_dma.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+        lib.sparse_ctx_wait_and_dma.restype = ctypes.c_int
+        lib.sparse_ctx_record_free.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+        lib.sparse_ctx_record_free.restype = ctypes.c_int
+        lib.sparse_ctx_destroy.argtypes = [ctypes.c_void_p]
+        lib.sparse_ctx_destroy.restype = None
+    if hasattr(lib, "sparse_ctx_create_v3"):
+        lib.sparse_ctx_create_v3.argtypes = [
+            ctypes.c_int,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_int,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_size_t,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_size_t,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_size_t,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_size_t,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+        ]
+        lib.sparse_ctx_create_v3.restype = ctypes.c_void_p
+    if hasattr(lib, "sparse_pred_configure"):
+        lib.sparse_pred_configure.argtypes = [ctypes.c_int, ctypes.c_int, ctypes.c_int]
+        lib.sparse_pred_configure.restype = None
+        lib.sparse_pred_register_layer.argtypes = [
+            ctypes.c_int,
+            ctypes.c_int,
+            ctypes.c_int,
+            ctypes.c_int,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_size_t,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_size_t,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_size_t,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_size_t,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+        ]
+        lib.sparse_pred_register_layer.restype = None
+        lib.sparse_pred_invalidate_layer.argtypes = [ctypes.c_int]
+        lib.sparse_pred_invalidate_layer.restype = None
+    if hasattr(lib, "sparse_pred_invalidate_all"):
+        lib.sparse_pred_invalidate_all.argtypes = []
+        lib.sparse_pred_invalidate_all.restype = None
+    if hasattr(lib, "launch_fused_remap_presence_cold_mask_i32"):
+        _fused_args = [
+            ctypes.c_void_p,  # topk_ids
+            ctypes.c_void_p,  # inv_perm_pad
+            ctypes.c_void_p,  # mapped_ids
+            ctypes.c_int,     # num_elems
+            ctypes.c_int,     # num_experts
+            ctypes.c_int,     # num_hot
+            ctypes.c_int,     # num_cold
+            ctypes.c_void_p,  # live_counts (nullable)
+            ctypes.c_void_p,  # pinned_buf (nullable)
+            ctypes.c_void_p,  # gpu_seq (nullable)
+            ctypes.c_void_p,  # main_stream_ptr
+        ]
+        lib.launch_fused_remap_presence_cold_mask_i32.argtypes = _fused_args
+        lib.launch_fused_remap_presence_cold_mask_i32.restype = ctypes.c_int
+        lib.launch_fused_remap_presence_cold_mask_i64.argtypes = _fused_args
+        lib.launch_fused_remap_presence_cold_mask_i64.restype = ctypes.c_int
+    if hasattr(lib, "launch_fused_add3_bf16"):
+        lib.launch_fused_add3_bf16.argtypes = [
+            ctypes.c_void_p,  # dst_ptr (w_out)
+            ctypes.c_void_p,  # b_ptr (cold_out)
+            ctypes.c_void_p,  # c_ptr (sh_out)
+            ctypes.c_size_t,  # numel
+            ctypes.c_void_p,  # stream_ptr
+        ]
+        lib.launch_fused_add3_bf16.restype = None
     return lib
+
+
+def _load_cold_compress_lib(lib_path: str) -> ctypes.CDLL:
+    lib = ctypes.CDLL(lib_path)
+    lib.pack_3bit_cpu.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_size_t, ctypes.c_void_p]
+    lib.pack_3bit_cpu.restype = None
+    lib.pack_2bit_cpu.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_size_t, ctypes.c_void_p]
+    lib.pack_2bit_cpu.restype = None
+    lib.launch_unpack_3bit.argtypes = [
+        ctypes.c_void_p, ctypes.c_void_p, ctypes.c_size_t, ctypes.c_uint32, ctypes.c_int, ctypes.c_void_p
+    ]
+    lib.launch_unpack_3bit.restype = ctypes.c_int
+    lib.launch_unpack_2bit.argtypes = [
+        ctypes.c_void_p, ctypes.c_void_p, ctypes.c_size_t, ctypes.c_uint32, ctypes.c_int, ctypes.c_void_p
+    ]
+    lib.launch_unpack_2bit.restype = ctypes.c_int
+    lib.sparse_comp_ctx_create.argtypes = [
+        ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int, ctypes.c_int, ctypes.c_uint32,
+        ctypes.c_void_p, ctypes.c_void_p, ctypes.c_size_t,
+        ctypes.c_void_p, ctypes.c_void_p, ctypes.c_size_t,
+        ctypes.c_void_p, ctypes.c_size_t,
+        ctypes.c_void_p, ctypes.c_size_t,
+        ctypes.c_void_p, ctypes.c_void_p, ctypes.c_size_t,
+        ctypes.c_void_p, ctypes.c_void_p, ctypes.c_size_t,
+        ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
+    ]
+    lib.sparse_comp_ctx_create.restype = ctypes.c_void_p
+    lib.sparse_comp_ctx_wait_dma_and_unpack.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+    lib.sparse_comp_ctx_wait_dma_and_unpack.restype = ctypes.c_int
+    lib.sparse_comp_ctx_record_free.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+    lib.sparse_comp_ctx_record_free.restype = ctypes.c_int
+    lib.sparse_comp_ctx_destroy.argtypes = [ctypes.c_void_p]
+    lib.sparse_comp_ctx_destroy.restype = None
+    return lib
+
+
+def _build_fp4_codebook(bits: int) -> tuple[bytes, int, bytes]:
+    """Return (nibble_to_code[16], lut_packed_u32, byte_remap_256) for sign-symmetric, zero-bias 3-bit or 2-bit."""
+    fp4 = [0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0, -0.0, -0.5, -1.0, -1.5, -2.0, -3.0, -4.0, -6.0]
+    if bits == 3:
+        # Sign-symmetric 8-level optimal codebook: ±{0.5, 1.5, 3.0, 6.0}
+        # Positive nibbles (0..7) map strictly to pos_nibs; negative (8..15) mirror via |8!
+        # Tie-breaking upward (1.0->1.5, -1.0->-1.5) preserves variance (std_ratio=0.929, SQNR=13.83 dB, mean_err=+0.00034)!
+        pos_nibs = [0x1, 0x3, 0x5, 0x7]
+    elif bits == 2:
+        # Sign-symmetric 4-level optimal codebook: ±{1.0, 4.0}
+        # (SQNR=9.33 dB, cos=0.9402, std_ratio=0.968, mean_err=+0.00033!)
+        pos_nibs = [0x2, 0x6]
+    else:
+        raise ValueError(f"Unsupported DSV41_COLD_TRANSPORT_BITS={bits}")
+    nibs = [n | 8 for n in reversed(pos_nibs)] + pos_nibs
+    n2c = bytearray(16)
+    n2n = bytearray(16)
+    for i in range(8):
+        best_pos = min(pos_nibs, key=lambda nib: (abs(fp4[nib] - fp4[i]), -abs(fp4[nib])))
+        n2n[i] = best_pos
+        n2c[i] = nibs.index(best_pos)
+        best_neg = best_pos | 8
+        n2n[i | 8] = best_neg
+        n2c[i | 8] = nibs.index(best_neg)
+    packed = 0
+    for c, nib in enumerate(nibs):
+        packed |= (nib & 0xF) << (4 * c)
+    b256 = bytearray(256)
+    for b in range(256):
+        b256[b] = n2n[b & 0xF] | (n2n[(b >> 4) & 0xF] << 4)
+    return bytes(n2c), packed, bytes(b256)
 
 
 def _load_cond_dma_lib(lib_path: str) -> ctypes.CDLL:
@@ -304,6 +484,12 @@ class HotColdLayerState:
     sparse_dma: _SparseLayerDma | None = None
     live_counts: torch.Tensor | None = None
     live_counts_prefill: torch.Tensor | None = None
+    # Optional 3-bit / 2-bit compressed cold weight transport buffers in pinned Node-0 RAM
+    comp_w1_cpu: torch.Tensor | None = None
+    comp_w2_cpu: torch.Tensor | None = None
+    comp_stride_w1: int = 0
+    comp_stride_w2: int = 0
+    sparse_comp_ctx: int = 0
 
 
 class _PrefillDmaDoubleBuffer:
@@ -316,12 +502,13 @@ class _PrefillDmaDoubleBuffer:
     Costs only 2 * 1.12 GiB = 2.24 GiB HBM3e total (reused across all 20 Encoder layers).
     """
 
-    def __init__(self, max_pack_bytes: int, device: torch.device):
+    def __init__(self, slot0_bytes: int, device: torch.device, slot1_bytes: int | None = None):
         self.device = device
-        self.max_pack_bytes = max_pack_bytes
+        self.max_pack_bytes = slot0_bytes
+        s1 = slot0_bytes if slot1_bytes is None else slot1_bytes
         self.slots = [
-            torch.zeros(max_pack_bytes, dtype=torch.uint8, device=device),
-            torch.zeros(max_pack_bytes, dtype=torch.uint8, device=device),
+            torch.zeros(slot0_bytes, dtype=torch.uint8, device=device),
+            torch.zeros(s1, dtype=torch.uint8, device=device),
         ]
         self.dma_stream = torch.cuda.Stream(device=device, priority=-1)
         self.cond_aux_stream = torch.cuda.Stream(device=device)
@@ -338,6 +525,26 @@ class _PrefillDmaDoubleBuffer:
         self.pending_slot: int = 0
         self.last_was_prefill: bool = False
         self.next_layer: dict[int, HotColdLayerState] = {}
+        self.pred_invalidate_all_fn: Callable[[], None] | None = None
+        # Optional 3-bit / 2-bit cold transport compression state
+        self.comp_lib: ctypes.CDLL | None = None
+        self.comp_bits: int = 0
+        self.comp_lut_packed: int = 0
+        self.comp_buf: torch.Tensor | None = None
+        self.comp_w1_max_bytes: int = 0
+        self.comp_free_ev: torch.cuda.Event | None = None
+
+    def init_cold_compression(
+        self, comp_lib: ctypes.CDLL, bits: int, lut_packed: int, max_comp_w1: int, max_comp_w2: int
+    ) -> None:
+        self.comp_lib = comp_lib
+        self.comp_bits = bits
+        self.comp_lut_packed = lut_packed
+        self.comp_w1_max_bytes = (max_comp_w1 + 4095) & ~4095
+        total_b = self.comp_w1_max_bytes + ((max_comp_w2 + 4095) & ~4095)
+        self.comp_buf = torch.zeros(total_b, dtype=torch.uint8, device=self.device)
+        self.comp_free_ev = torch.cuda.Event()
+        self.comp_free_ev.record(torch.cuda.current_stream(self.device))
 
     def sync_before_fullgraph(self, main_stream: torch.cuda.Stream) -> None:
         """Ensure any prior prefill DMA prefetch is drained and slot free events are fenced."""
@@ -347,6 +554,10 @@ class _PrefillDmaDoubleBuffer:
         if self.last_was_prefill:
             self.free_events[0].record(main_stream)
             self.free_events[1].record(main_stream)
+            if self.comp_free_ev is not None:
+                self.comp_free_ev.record(main_stream)
+            if self.pred_invalidate_all_fn is not None:
+                self.pred_invalidate_all_fn()
             self.last_was_prefill = False
 
     def launch_intra_layer(
@@ -393,6 +604,53 @@ class _PrefillDmaDoubleBuffer:
     def _launch_copy(self, slot_idx: int, hc: HotColdLayerState) -> None:
         pack = hc.cold_cpu_pack
         assert pack is not None
+        if (
+            self.comp_lib is not None
+            and self.comp_buf is not None
+            and self.comp_free_ev is not None
+            and hc.comp_w1_cpu is not None
+            and hc.comp_w2_cpu is not None
+            and hc.pack_spans is not None
+        ):
+            (w1_s, w1_e), (w1s_s, w1s_e), (w2_s, w2_e), (w2s_s, w2s_e) = hc.pack_spans
+            w1c_n = hc.comp_w1_cpu.numel()
+            w2c_n = hc.comp_w2_cpu.numel()
+            c_w1 = self.comp_buf[:w1c_n]
+            c_w2 = self.comp_buf[self.comp_w1_max_bytes : self.comp_w1_max_bytes + w2c_n]
+            slot_buf = self.slots[slot_idx]
+            with torch.cuda.stream(self.dma_stream):
+                self.dma_stream.wait_event(self.free_events[slot_idx])
+                self.dma_stream.wait_event(self.comp_free_ev)
+                c_w1.copy_(hc.comp_w1_cpu, non_blocking=True)
+                c_w2.copy_(hc.comp_w2_cpu, non_blocking=True)
+                slot_buf[w1s_s:w1s_e].copy_(pack[w1s_s:w1s_e], non_blocking=True)
+                slot_buf[w2s_s:w2s_e].copy_(pack[w2s_s:w2s_e], non_blocking=True)
+                fn = (
+                    self.comp_lib.launch_unpack_3bit
+                    if self.comp_bits == 3
+                    else self.comp_lib.launch_unpack_2bit
+                )
+                rc1 = fn(
+                    c_w1.data_ptr(),
+                    slot_buf.data_ptr() + w1_s,
+                    w1_e - w1_s,
+                    self.comp_lut_packed,
+                    152,
+                    self.dma_stream.cuda_stream,
+                )
+                rc2 = fn(
+                    c_w2.data_ptr(),
+                    slot_buf.data_ptr() + w2_s,
+                    w2_e - w2_s,
+                    self.comp_lut_packed,
+                    152,
+                    self.dma_stream.cuda_stream,
+                )
+                if rc1 != 0 or rc2 != 0:
+                    raise RuntimeError(f"[dsv41-cold-comp] prefill unpack rc=({rc1},{rc2})")
+                self.comp_free_ev.record(self.dma_stream)
+                self.done_events[slot_idx].record(self.dma_stream)
+            return
         nbytes = pack.numel()
         with torch.cuda.stream(self.dma_stream):
             self.dma_stream.wait_event(self.free_events[slot_idx])
@@ -402,6 +660,8 @@ class _PrefillDmaDoubleBuffer:
     def acquire_and_prefetch(
         self, hc: HotColdLayerState, main_stream: torch.cuda.Stream
     ) -> int:
+        if self.pred_invalidate_all_fn is not None:
+            self.pred_invalidate_all_fn()
         self.last_was_prefill = True
         if self.pending_layer == hc.layer_idx:
             my_slot = self.pending_slot
@@ -614,6 +874,33 @@ def install() -> bool:
     arena_box: dict[str, _PinnedUvaArena | None] = {"arena": None}
     dma_box: dict[str, _PrefillDmaDoubleBuffer | None] = {"buf": None}
     layer_states: dict[int, HotColdLayerState] = {}
+    sparse_stats_enabled = os.environ.get("DSV41_SPARSE_STATS", "0").strip() == "1"
+    sparse_stats = [0, 0, 0, 0]  # [layer_calls, sum_n_act, sum_num_cold, zero_skips]
+    step_prof_enabled = os.environ.get("DSV41_STEP_PROFILE", "0").strip() == "1"
+    step_prof_every = int(os.environ.get("DSV41_STEP_PROFILE_EVERY", "50").strip() or "50")
+    # Non-blocking double-buffered 40-layer CUDA event profiler (ZERO cudaStreamSynchronize!)
+    step_prof = {
+        "step": 0,
+        "active": False,
+        "cur_M": 0,
+        "cur_n_act": [0] * NUM_LAYERS,
+        "cur_seen": [False] * NUM_LAYERS,
+        "prev_ready": False,
+        "prev_M": 0,
+        "prev_n_act": [0] * NUM_LAYERS,
+        "prev_seen": [False] * NUM_LAYERS,
+        "buf_idx": 0,
+        "ev_b": None,  # [2][40] before dma wait (right after Hot MoE)
+        "ev_w": None,  # [2][40] after dma wait (exposed C2C stall)
+        "ev_c": None,  # [2][40] after cold MoE + add_
+    }
+    sparse_cold_graph_enabled = os.environ.get("DSV41_SPARSE_COLD_GRAPH", "0").strip() == "1"
+    cold_graph_pool_box: list[object | None] = [None]
+    cold_graph_keepalive: list[object] = []
+    cold_transport_bits = int(os.environ.get("DSV41_COLD_TRANSPORT_BITS", "0").strip() or "0")
+    cold_transport_lib_path = os.environ.get(
+        "DSV41_COLD_TRANSPORT_LIB", "/work/patches/libcold_compress_dma.so"
+    ).strip()
 
     _dyn_requested = (
         plan_path.lower() in ("dynamic", "auto")
@@ -641,6 +928,11 @@ def install() -> bool:
                 if mgr is not None:
                     mgr.counts_gpu.zero_()
                     mgr.ema.zero_()
+                    if mgr.cfg.seed_prior > 0.0:
+                        for _li, _hc in mgr.layers.items():
+                            _hot = mgr.perm[_li][: _hc.num_hot]
+                            if _hot:
+                                mgr.ema[_li, _hot] = mgr.cfg.seed_prior
                     mgr.pending_swaps.clear()
                     mgr.snap_pending = False
                     mgr.step_count = 0
@@ -654,12 +946,183 @@ def install() -> bool:
                     flush=True,
                 )
 
+        import time as _t_step
+
+        full_step_prof = {
+            "enabled": os.environ.get("DSV41_FULL_STEP_PROF", "1").strip() == "1",
+            "n": 0,
+            "t_prev": 0.0,
+            "sum_inter_ms": 0.0,
+            "sum_exec_ms": 0.0,
+            "sum_st_ms": 0.0,
+            "sum_sample_ms": 0.0,
+            "sum_propose_ms": 0.0,
+            "cnt": 0,
+            "last_l0_39_ms": 0.0,
+            "last_l0_39_M": 0,
+            "propose_hooked": False,
+            "cupti_trigger": os.environ.get("DSV41_CUPTI_TRIGGER_FILE", "").strip(),
+            "cupti_out": os.environ.get("DSV41_CUPTI_OUT_JSON", "").strip(),
+            "cupti_steps": int(os.environ.get("DSV41_CUPTI_STEPS", "3").strip() or "3"),
+            "cupti_prof": None,
+            "cupti_rem": 0,
+        }
+        _orig_sample_tokens = getattr(_GMR, "sample_tokens", None)
+        _orig_sample = getattr(_GMR, "sample", None)
+
         def _dsv41_dyn_execute_model(self, *args, **kwargs):
             if dyn_armed["ready"]:
                 mgr = dyn_box["mgr"]
                 if mgr is not None:
                     mgr.on_step_boundary(dma_box["buf"])
-            return _orig_execute_model(self, *args, **kwargs)
+                if full_step_prof["enabled"] and not full_step_prof["propose_hooked"]:
+                    spec = getattr(self, "speculator", None)
+                    if spec is not None and hasattr(spec, "propose"):
+                        _orig_prop = spec.propose
+
+                        def _timed_propose(*pa, **pkw):
+                            tp0 = _t_step.perf_counter()
+                            try:
+                                return _orig_prop(*pa, **pkw)
+                            finally:
+                                full_step_prof["sum_propose_ms"] += (_t_step.perf_counter() - tp0) * 1000.0
+
+                        spec.propose = _timed_propose
+                    full_step_prof["propose_hooked"] = True
+            if not full_step_prof["enabled"] or not dyn_armed["ready"]:
+                return _orig_execute_model(self, *args, **kwargs)
+            t0 = _t_step.perf_counter()
+            if full_step_prof["t_prev"] > 0.0:
+                dt_inter = (t0 - full_step_prof["t_prev"]) * 1000.0
+                if dt_inter < 2000.0:  # ignore idle gaps between benchmark suites
+                    full_step_prof["sum_inter_ms"] += dt_inter
+                    full_step_prof["cnt"] += 1
+            full_step_prof["t_prev"] = t0
+            _trig = full_step_prof["cupti_trigger"]
+            if _trig and full_step_prof["cupti_prof"] is None and (full_step_prof["n"] % 5 == 0):
+                if os.path.exists(_trig):
+                    try:
+                        os.unlink(_trig)
+                    except OSError:
+                        pass
+                    try:
+                        _p = torch.profiler.profile(
+                            activities=[torch.profiler.ProfilerActivity.CUDA],
+                            record_shapes=False,
+                        )
+                        _p.__enter__()
+                        full_step_prof["cupti_prof"] = _p
+                        full_step_prof["cupti_rem"] = full_step_prof["cupti_steps"]
+                        print(
+                            f"[dsv41-cupti-prof] Started {full_step_prof['cupti_steps']}-step CUPTI CUDA kernel capture at step={full_step_prof['n']}",
+                            flush=True,
+                        )
+                    except Exception as _exc:
+                        print(f"[dsv41-cupti-prof] Failed to start: {_exc}", flush=True)
+            out = _orig_execute_model(self, *args, **kwargs)
+            if full_step_prof["cupti_prof"] is not None:
+                full_step_prof["cupti_rem"] -= 1
+                if full_step_prof["cupti_rem"] <= 0:
+                    _p = full_step_prof["cupti_prof"]
+                    full_step_prof["cupti_prof"] = None
+                    try:
+                        torch.cuda.synchronize()
+                        _p.__exit__(None, None, None)
+                        _nsteps = max(1, full_step_prof["cupti_steps"])
+                        _evts = sorted(
+                            _p.key_averages(),
+                            key=lambda e: getattr(e, "self_device_time_total", getattr(e, "self_cuda_time_total", 0)),
+                            reverse=True,
+                        )
+                        _tot_us = sum(
+                            getattr(e, "self_device_time_total", getattr(e, "self_cuda_time_total", 0))
+                            for e in _evts
+                        )
+                        print(
+                            f"[dsv41-cupti-prof] Captured {_nsteps} steps, total CUDA kernel time={_tot_us/1000.0/_nsteps:.2f}ms/step (M={full_step_prof['last_l0_39_M']}):",
+                            flush=True,
+                        )
+                        _rows = []
+                        for _e in _evts[:45]:
+                            _us = getattr(_e, "self_device_time_total", getattr(_e, "self_cuda_time_total", 0))
+                            if _us <= 0:
+                                continue
+                            _ms_step = _us / 1000.0 / _nsteps
+                            _pct = 100.0 * _us / max(1.0, _tot_us)
+                            _rows.append({
+                                "name": _e.key,
+                                "count_per_step": round(_e.count / _nsteps, 1),
+                                "ms_per_step": round(_ms_step, 3),
+                                "pct": round(_pct, 2),
+                            })
+                            print(
+                                f"  [cupti] {_ms_step:7.3f} ms/step ({_pct:5.2f}%) x{_e.count/_nsteps:5.1f} | {_e.key[:110]}",
+                                flush=True,
+                            )
+                        if full_step_prof["cupti_out"]:
+                            with open(full_step_prof["cupti_out"], "w") as _f:
+                                json.dump(
+                                    {
+                                        "steps": _nsteps,
+                                        "M": full_step_prof["last_l0_39_M"],
+                                        "total_cuda_ms_per_step": round(_tot_us / 1000.0 / _nsteps, 3),
+                                        "kernels": _rows,
+                                    },
+                                    _f,
+                                    indent=2,
+                                )
+                    except Exception as _exc:
+                        print(f"[dsv41-cupti-prof] Failed to dump: {_exc}", flush=True)
+            dt_exec = (_t_step.perf_counter() - t0) * 1000.0
+            full_step_prof["sum_exec_ms"] += dt_exec
+            full_step_prof["n"] += 1
+            if full_step_prof["n"] % 50 == 0 and full_step_prof["cnt"] > 0:
+                avg_inter = full_step_prof["sum_inter_ms"] / full_step_prof["cnt"]
+                avg_exec = full_step_prof["sum_exec_ms"] / 50.0
+                avg_st = full_step_prof["sum_st_ms"] / 50.0
+                avg_samp = full_step_prof["sum_sample_ms"] / 50.0
+                avg_prop = full_step_prof["sum_propose_ms"] / 50.0
+                avg_sched = max(0.0, avg_inter - avg_exec - avg_st)
+                l039 = full_step_prof["last_l0_39_ms"]
+                l039_m = full_step_prof["last_l0_39_M"]
+                print(
+                    f"[dsv41-full-step] step={full_step_prof['n']} M={l039_m} "
+                    f"inter={avg_inter:.2f}ms | exec={avg_exec:.2f}ms (L0..39={l039:.2f}ms) | "
+                    f"sample_tok={avg_st:.2f}ms (sample={avg_samp:.2f}ms propose={avg_prop:.2f}ms) | "
+                    f"sched_other={avg_sched:.2f}ms",
+                    flush=True,
+                )
+                full_step_prof["sum_inter_ms"] = 0.0
+                full_step_prof["sum_exec_ms"] = 0.0
+                full_step_prof["sum_st_ms"] = 0.0
+                full_step_prof["sum_sample_ms"] = 0.0
+                full_step_prof["sum_propose_ms"] = 0.0
+                full_step_prof["cnt"] = 0
+            return out
+
+        if _orig_sample_tokens is not None and full_step_prof["enabled"]:
+            def _dsv41_timed_sample_tokens(self, *args, **kwargs):
+                if not dyn_armed["ready"]:
+                    return _orig_sample_tokens(self, *args, **kwargs)
+                ts0 = _t_step.perf_counter()
+                try:
+                    return _orig_sample_tokens(self, *args, **kwargs)
+                finally:
+                    full_step_prof["sum_st_ms"] += (_t_step.perf_counter() - ts0) * 1000.0
+
+            _GMR.sample_tokens = _dsv41_timed_sample_tokens
+
+        if _orig_sample is not None and full_step_prof["enabled"]:
+            def _dsv41_timed_sample(self, *args, **kwargs):
+                if not dyn_armed["ready"]:
+                    return _orig_sample(self, *args, **kwargs)
+                ts0 = _t_step.perf_counter()
+                try:
+                    return _orig_sample(self, *args, **kwargs)
+                finally:
+                    full_step_prof["sum_sample_ms"] += (_t_step.perf_counter() - ts0) * 1000.0
+
+            _GMR.sample = _dsv41_timed_sample
 
         _GMR.capture_model = _dsv41_dyn_capture_model
         _GMR.execute_model = _dsv41_dyn_execute_model
@@ -670,6 +1133,7 @@ def install() -> bool:
         )
     prefill_dma_enabled = os.environ.get("DSV41_PREFILL_DMA_PREFETCH", "0").strip() == "1"
     prefill_dma_min_m = int(os.environ.get("DSV41_PREFILL_DMA_MIN_M", "2048"))
+    dyn_decode_max_m = int(os.environ.get("DSV41_DYNAMIC_DECODE_MAX_M", str(prefill_dma_min_m)))
     prefill_dma_max_cold = int(os.environ.get("DSV41_PREFILL_DMA_MAX_COLD", "192"))
     prefill_dma_max_layer = int(os.environ.get("DSV41_PREFILL_DMA_MAX_LAYER", "40"))
     decode_dma_min_m = int(os.environ.get("DSV41_DECODE_DMA_MIN_M", "0"))
@@ -681,6 +1145,23 @@ def install() -> bool:
     sparse_dma_max_layer = int(os.environ.get("DSV41_SPARSE_DMA_MAX_LAYER", str(prefill_dma_max_layer)))
     sparse_dma_lib_path = os.environ.get("DSV41_SPARSE_DMA_LIB", "/work/patches/libsparse_batch_dma.so")
     sparse_dma_lib: ctypes.CDLL | None = None
+    pred_prefetch_mode = int(os.environ.get("DSV41_PRED_PREFETCH_MODE", "0"))
+    pred_prefetch_max = int(os.environ.get("DSV41_PRED_PREFETCH_MAX", "48"))
+    pred_prefetch_min = int(os.environ.get("DSV41_PRED_PREFETCH_MIN", "4"))
+    fused_remap_enabled = os.environ.get("DSV41_FUSED_REMAP", "0").strip() == "1"
+    fi_phase3_end = int(os.environ.get("DSV41_FI_PHASE3_END", "0").strip() or "0")
+    if fi_phase3_end > 4096:
+        try:
+            import flashinfer.fused_moe.utils as _fi_moe_utils
+
+            _fi_moe_utils._PHASE3_END = fi_phase3_end
+            _fi_moe_utils.make_hybrid_bucket_mapper.cache_clear()
+            print(
+                f"[dsv41-fi-buckets] Extended FlashInfer MoE Phase-3 linear-512 buckets: _PHASE3_END={fi_phase3_end}",
+                flush=True,
+            )
+        except Exception as _exc:
+            print(f"[dsv41-fi-buckets] Failed to extend _PHASE3_END: {_exc}", flush=True)
     cond_dma_min_m = int(os.environ.get("DSV41_COND_DMA_MIN_M", "0"))
     cond_dma_max_m = int(os.environ.get("DSV41_COND_DMA_MAX_M", str(sparse_dma_min_m if sparse_dma_min_m > 0 else 96)))
     cond_dma_enabled = cond_dma_min_m > 0 and cond_dma_min_m < cond_dma_max_m
@@ -855,6 +1336,109 @@ def install() -> bool:
             f"(sparse={sparse_dma_enabled} minM={sparse_dma_min_m} maxC={sparse_dma_max_cold} maxL={sparse_dma_max_layer}; "
             f"cond={cond_dma_enabled} M=[{cond_dma_min_m},{cond_dma_max_m}) grp={cond_dma_group} cold_if={cond_dma_cold_if} "
             f"maxC={cond_dma_max_cold} maxL={cond_dma_max_layer})",
+            flush=True,
+        )
+
+    defer_shared_enabled = os.environ.get("DSV41_DEFER_SHARED_OVERLAP", "0").strip() == "1"
+    fused_add3_enabled = (
+        defer_shared_enabled and os.environ.get("DSV41_FUSED_ADD3", "0").strip() == "1"
+    )
+    deferred_shared_box: list[tuple[Any, torch.Tensor, int] | None] = [None]
+    fused_add3_done_box: list[bool] = [False]
+    deferred_shared_stats = [0, 0]  # [overlapped_in_sparse, fallback_non_sparse]
+    deferred_shared_alias_checked: set[int] = set()
+    if defer_shared_enabled and sparse_dma_enabled:
+        from vllm.model_executor.layers.fused_moe.runner.moe_runner import MoERunner as _MoERunner
+        from vllm.model_executor.layers.fused_moe.runner.shared_experts import (
+            SharedExpertsOrder as _SEO,
+        )
+
+        _orig_apply_qm = _MoERunner._apply_quant_method
+        _orig_maybe_scale = _MoERunner._maybe_apply_routed_scale_to_output
+
+        def _dsv41_maybe_scale(self, shared_output, fused_output):
+            if fused_add3_done_box[0]:
+                fused_add3_done_box[0] = False
+                # Fused 3-way add already accumulated (hot + cold) + shared into fused_output!
+                return (None, fused_output)
+            return _orig_maybe_scale(self, shared_output, fused_output)
+
+        def _dsv41_apply_qm(
+            self,
+            hidden_states,
+            router_logits,
+            shared_experts_input,
+            input_ids=None,
+            shared_experts_overlapping=False,
+            hidden_states_scale=None,
+        ):
+            sh = self._shared_experts
+            qm = self.routed_experts.quant_method
+            mk = getattr(qm, "moe_kernel", None)
+            fe = getattr(mk, "fused_experts", None) if mk is not None else None
+            hc = getattr(fe, "_dsv41_hot_cold", None) if fe is not None else None
+            can_defer = (
+                hc is not None
+                and sh is not None
+                and shared_experts_input is not None
+                and not shared_experts_overlapping
+                and hidden_states_scale is None
+                and sh._stream is None
+                and not qm.is_monolithic
+                and self.moe_config.tp_size == 1
+                and self.moe_config.ep_size == 1
+                and self.routed_scaling_factor == 1.0
+                and not self.moe_config.should_defer_moe_finalize(hidden_states.shape[0])
+                and sh._determine_shared_experts_order(shared_experts_input) == _SEO.NO_OVERLAP
+                and deferred_shared_box[0] is None
+            )
+            if not can_defer:
+                fused_add3_done_box[0] = False
+                return _orig_apply_qm(
+                    self,
+                    hidden_states,
+                    router_logits,
+                    shared_experts_input,
+                    input_ids=input_ids,
+                    shared_experts_overlapping=shared_experts_overlapping,
+                    hidden_states_scale=hidden_states_scale,
+                )
+            fused_add3_done_box[0] = False
+            deferred_shared_box[0] = (sh, shared_experts_input, hc.layer_idx)
+            try:
+                topk_weights, topk_ids = self.router.select_experts(
+                    hidden_states=hidden_states,
+                    router_logits=router_logits,
+                    topk_indices_dtype=self._quant_method.topk_indices_dtype,
+                    input_ids=input_ids,
+                )
+                fused_out = self.routed_experts.forward_modular(
+                    x=hidden_states,
+                    topk_weights=topk_weights,
+                    topk_ids=topk_ids,
+                    shared_experts=sh,
+                    shared_experts_input=shared_experts_input,
+                )
+            except BaseException:
+                deferred_shared_box[0] = None
+                fused_add3_done_box[0] = False
+                raise
+            rem = deferred_shared_box[0]
+            if rem is not None:
+                deferred_shared_box[0] = None
+                rem_sh, rem_in, _ = rem
+                idx = rem_sh._output_idx
+                assert rem_sh._output[idx] is None
+                rem_sh._output[idx] = rem_sh._layer(rem_in)
+                deferred_shared_stats[1] += 1
+            return (sh.output, fused_out)
+
+        _MoERunner._apply_quant_method = _dsv41_apply_qm
+        if fused_add3_enabled:
+            _MoERunner._maybe_apply_routed_scale_to_output = _dsv41_maybe_scale
+        print(
+            f"[dsv41-defer-shared] Installed same-stream Deferred Shared-Experts DMA-Overlap hook "
+            f"(fused_add3={fused_add3_enabled})",
             flush=True,
         )
 
@@ -1102,12 +1686,17 @@ def install() -> bool:
                 and layer_states[i].cold_cpu_pack is not None
             ]
             if eligible:
-                max_pack = max(s.cold_cpu_pack.numel() for s in eligible)  # type: ignore[union-attr]
-                dbuf = _PrefillDmaDoubleBuffer(max_pack, device)
                 prefill_elig = [
                     s for s in eligible
                     if s.layer_idx < prefill_dma_max_layer and s.num_cold <= prefill_dma_max_cold
                 ]
+                max_pack = max(s.cold_cpu_pack.numel() for s in eligible)  # type: ignore[union-attr]
+                max_prefill_pack = (
+                    max(s.cold_cpu_pack.numel() for s in prefill_elig)  # type: ignore[union-attr]
+                    if prefill_elig
+                    else 0
+                )
+                dbuf = _PrefillDmaDoubleBuffer(max_pack, device, slot1_bytes=max_prefill_pack)
                 for a, b in zip(prefill_elig, prefill_elig[1:]):
                     dbuf.next_layer[a.layer_idx] = b
                 sparse_count = 0
@@ -1127,8 +1716,40 @@ def install() -> bool:
                         and s.num_hot > 0
                         and s.pack_spans is not None
                     ]
+                    pred_active = (
+                        pred_prefetch_mode > 0
+                        and sparse_dma_enabled
+                        and sparse_dma_lib is not None
+                        and hasattr(sparse_dma_lib, "sparse_pred_configure")
+                    )
+                    if pred_active:
+                        sparse_dma_lib.sparse_pred_configure(
+                            pred_prefetch_mode, pred_prefetch_max, pred_prefetch_min
+                        )
+                        dbuf.pred_invalidate_all_fn = sparse_dma_lib.sparse_pred_invalidate_all
+                        mgr_now = dyn_box["mgr"]
+                        if mgr_now is not None:
+                            mgr_now.on_layer_swapped = sparse_dma_lib.sparse_pred_invalidate_layer
+                    slot1_cap = int(dbuf.slots[1].numel())
+                    prev_slot_by_layer: dict[int, int] = {}
+                    pred_elig_count = 0
+                    last_sparse_slot = (
+                        (sparse_elig[-1].layer_idx & 1)
+                        if (
+                            pred_active
+                            and sparse_elig
+                            and sparse_elig[-1].cold_cpu_pack is not None
+                            and int(sparse_elig[-1].cold_cpu_pack.numel()) <= slot1_cap
+                        )
+                        else 0
+                    )
                     for ord_idx, st in enumerate(sparse_elig):
-                        slot = ord_idx & 1
+                        # When Predictive Ping-Pong Prefetch (v3) is enabled, layers whose cold pack
+                        # fits in slot1 alternate slot0 (even L) and slot1 (odd L) at ZERO extra HBM!
+                        if pred_active and st.cold_cpu_pack is not None and int(st.cold_cpu_pack.numel()) <= slot1_cap:
+                            slot = st.layer_idx & 1
+                        else:
+                            slot = 0
                         buf = dbuf.slots[slot]
                         (w1_s, w1_e), (w1s_s, w1s_e), (w2_s, w2_e), (w2s_s, w2s_e) = st.pack_spans  # type: ignore[misc]
                         views = (
@@ -1167,11 +1788,148 @@ def install() -> bool:
                             w2_s=w2_s,
                             w2s_s=w2s_s,
                         )
+                        if pred_active:
+                            prev_s = last_sparse_slot if st.layer_idx == 0 else prev_slot_by_layer.get(st.layer_idx - 1, -1)
+                            is_pred_elig = 1 if (prev_s != -1 and prev_s != slot) else 0
+                            if is_pred_elig:
+                                pred_elig_count += 1
+                            sparse_dma_lib.sparse_pred_register_layer(
+                                st.layer_idx,
+                                st.num_cold,
+                                slot,
+                                is_pred_elig,
+                                st.sparse_dma.base_src + w1_s,
+                                st.sparse_dma.base_dst + w1_s,
+                                st.sparse_dma.stride_w1,
+                                st.sparse_dma.base_src + w1s_s,
+                                st.sparse_dma.base_dst + w1s_s,
+                                st.sparse_dma.stride_w1s,
+                                st.sparse_dma.base_src + w2_s,
+                                st.sparse_dma.base_dst + w2_s,
+                                st.sparse_dma.stride_w2,
+                                st.sparse_dma.base_src + w2s_s,
+                                st.sparse_dma.base_dst + w2s_s,
+                                st.sparse_dma.stride_w2s,
+                                dbuf.dma_stream.cuda_stream,
+                                dbuf.free_events[slot].cuda_event,
+                                dbuf.done_events[slot].cuda_event,
+                            )
+                        prev_slot_by_layer[st.layer_idx] = slot
                         sparse_count += 1
+                    if pred_active:
+                        print(
+                            f"[dsv41-pred-dma] Armed ZERO-HBM Ping-Pong Predictive Prefetch "
+                            f"(mode={pred_prefetch_mode}, max={pred_prefetch_max}, min={pred_prefetch_min}, "
+                            f"eligible={pred_elig_count}/{sparse_count} layers)",
+                            flush=True,
+                        )
                 dma_box["buf"] = dbuf
+                if cold_transport_bits in (2, 3):
+                    import time as _t_comp
+                    from concurrent.futures import ThreadPoolExecutor
+                    import numpy as _np
+
+                    t0_c = _t_comp.perf_counter()
+                    comp_lib = _load_cold_compress_lib(cold_transport_lib_path)
+                    n2c_bytes, lut_packed, b256_bytes = _build_fp4_codebook(cold_transport_bits)
+                    n2c_arr = _np.frombuffer(n2c_bytes, dtype=_np.uint8).copy()
+                    b256_arr = _np.frombuffer(b256_bytes, dtype=_np.uint8).copy()
+                    num_c, den_c = (3, 4) if cold_transport_bits == 3 else (1, 2)
+                    tot_comp_bytes = 0
+                    max_comp_w1 = 0
+                    max_comp_w2 = 0
+                    for st in eligible:
+                        assert st.pack_spans is not None
+                        (w1_s, w1_e), _, (w2_s, w2_e), _ = st.pack_spans
+                        c1 = ((w1_e - w1_s) * num_c) // den_c
+                        c2 = ((w2_e - w2_s) * num_c) // den_c
+                        max_comp_w1 = max(max_comp_w1, c1)
+                        max_comp_w2 = max(max_comp_w2, c2)
+                        tot_comp_bytes += ((c1 + 4095) & ~4095) + ((c2 + 4095) & ~4095)
+                    comp_cpu_arena = torch.empty(tot_comp_bytes + 65536, dtype=torch.uint8, pin_memory=True)
+                    _PINNED_KEEPALIVE.append(comp_cpu_arena)
+                    off_c = 0
+                    pack_jobs = []
+                    for st in eligible:
+                        assert st.pack_spans is not None and st.cold_cpu_pack is not None
+                        (w1_s, w1_e), _, (w2_s, w2_e), _ = st.pack_spans
+                        c1 = ((w1_e - w1_s) * num_c) // den_c
+                        c2 = ((w2_e - w2_s) * num_c) // den_c
+                        st.comp_w1_cpu = comp_cpu_arena[off_c : off_c + c1]
+                        off_c = (off_c + c1 + 4095) & ~4095
+                        st.comp_w2_cpu = comp_cpu_arena[off_c : off_c + c2]
+                        off_c = (off_c + c2 + 4095) & ~4095
+                        st.comp_stride_w1 = c1 // st.num_cold
+                        st.comp_stride_w2 = c2 // st.num_cold
+                        pack_jobs.append((st, w1_s, w1_e, w2_s, w2_e))
+
+                    pack_fn = comp_lib.pack_3bit_cpu if cold_transport_bits == 3 else comp_lib.pack_2bit_cpu
+                    keep_lossless_archive = bool(dyn_cfg is not None and dyn_cfg.enabled)
+
+                    def _pack_one_layer(job):
+                        st_j, w1_s, w1_e, w2_s, w2_e = job
+                        pk = st_j.cold_cpu_pack
+                        pack_fn(pk.data_ptr() + w1_s, st_j.comp_w1_cpu.data_ptr(), w1_e - w1_s, n2c_arr.ctypes.data)
+                        pack_fn(pk.data_ptr() + w2_s, st_j.comp_w2_cpu.data_ptr(), w2_e - w2_s, n2c_arr.ctypes.data)
+                        # When static (no dynamic swaps), remap raw cold_cpu_pack in place so M<minM UVA
+                        # matches bit-for-bit; when Dynamic Cache is active, keep cold_cpu_pack 100% LOSSLESS
+                        # MXFP4 so every promoted expert returns to HBM3e bit-exact with zero double-quant!
+                        if not keep_lossless_archive:
+                            for s_o, e_o in ((w1_s, w1_e), (w2_s, w2_e)):
+                                view_np = pk[s_o:e_o].numpy()
+                                view_np[:] = b256_arr[view_np]
+
+                    with ThreadPoolExecutor(max_workers=16) as ex:
+                        list(ex.map(_pack_one_layer, pack_jobs))
+                    if keep_lossless_archive and dyn_box["mgr"] is not None:
+                        dyn_box["mgr"].set_cold_compressor(pack_fn, n2c_arr)  # type: ignore[attr-defined]
+
+                    dbuf.init_cold_compression(comp_lib, cold_transport_bits, lut_packed, max_comp_w1, max_comp_w2)
+                    assert dbuf.comp_buf is not None and dbuf.comp_free_ev is not None
+                    for st in eligible:
+                        sp_l = st.sparse_dma
+                        if sp_l is not None and st.comp_w1_cpu is not None and st.comp_w2_cpu is not None:
+                            st.sparse_comp_ctx = int(
+                                comp_lib.sparse_comp_ctx_create(
+                                    sp_l.pinned_host_ptr,
+                                    ctypes.byref(sp_l.last_seq),
+                                    st.num_cold,
+                                    cold_transport_bits,
+                                    lut_packed,
+                                    st.comp_w1_cpu.data_ptr(),
+                                    dbuf.comp_buf.data_ptr(),
+                                    st.comp_stride_w1,
+                                    st.comp_w2_cpu.data_ptr(),
+                                    dbuf.comp_buf.data_ptr() + dbuf.comp_w1_max_bytes,
+                                    st.comp_stride_w2,
+                                    sp_l.base_dst + sp_l.w1_s,
+                                    sp_l.stride_w1,
+                                    sp_l.base_dst + sp_l.w2_s,
+                                    sp_l.stride_w2,
+                                    sp_l.base_src + sp_l.w1s_s,
+                                    sp_l.base_dst + sp_l.w1s_s,
+                                    sp_l.stride_w1s,
+                                    sp_l.base_src + sp_l.w2s_s,
+                                    sp_l.base_dst + sp_l.w2s_s,
+                                    sp_l.stride_w2s,
+                                    dbuf.dma_stream.cuda_stream,
+                                    dbuf.free_events[sp_l.dma_slot].cuda_event,
+                                    dbuf.comp_free_ev.cuda_event,
+                                    dbuf.done_events[sp_l.dma_slot].cuda_event,
+                                )
+                            )
+                    print(
+                        f"[dsv41-cold-comp] Packed {len(eligible)}L cold experts to {cold_transport_bits}-bit "
+                        f"in {_t_comp.perf_counter() - t0_c:.2f}s "
+                        f"(Grace comp_arena={tot_comp_bytes / (1 << 30):.2f} GiB, "
+                        f"HBM comp_buf={dbuf.comp_buf.numel() / (1 << 30):.2f} GiB, lut=0x{lut_packed:08x}, "
+                        f"original UE8M0 scales 100% untouched!)",
+                        flush=True,
+                    )
                 print(
                     f"[dsv41-hot-cold] Copy-Engine DMA buffer ready: "
-                    f"2 x {max_pack / (1 << 30):.3f} GiB = {2 * max_pack / (1 << 30):.3f} GiB HBM "
+                    f"slot0={max_pack / (1 << 30):.3f} GiB + slot1={max_prefill_pack / (1 << 30):.3f} GiB = "
+                    f"{(max_pack + max_prefill_pack) / (1 << 30):.3f} GiB HBM "
                     f"(prefill={len(prefill_elig)}L min_M={prefill_dma_min_m} maxC={prefill_dma_max_cold}; "
                     f"sparse_decode={sparse_count}L min_M={sparse_dma_min_m} maxC={sparse_dma_max_cold}; "
                     f"cond_decode={cond_dma_enabled} M=[{cond_dma_min_m},{cond_dma_max_m}); "
@@ -1264,18 +2022,6 @@ def install() -> bool:
                 apply_router_weight_on_input,
             )
 
-        topk_ids_i32 = topk_ids.to(dtype=torch.int32)
-        M_route = topk_ids_i32.size(0)
-        if hc.inv_perm_padded.shape[0] == NUM_EXPERTS + 1:
-            idx_plus_one = topk_ids_i32.clamp(-1, NUM_EXPERTS - 1).to(torch.long) + 1
-            mapped_ids = hc.inv_perm_padded[idx_plus_one].to(topk_ids_i32.dtype)
-            dyn_mgr = dyn_box["mgr"]
-            if dyn_mgr is not None and hc.live_counts is not None:
-                dyn_mgr.record_routes_gpu(hc, idx_plus_one, is_decode=(M_route <= 1176))
-        else:
-            mapped_ids = remap_topk_ids(topk_ids_i32, hc.inv_perm_padded)
-        topk = mapped_ids.size(-1)
-
         if a1q_scale is not None:
             x_quant = hidden_states
             x_scale = a1q_scale.view(torch.float8_e4m3fn)
@@ -1284,6 +2030,7 @@ def install() -> bool:
             x_quant = hidden_states
             x_scale = None
 
+        topk = topk_ids.size(-1)
         act_type = self._flashinfer_activation_type(activation)
         tune_max = fi_moe_largest_bucket(self.moe_config)
         M = x_quant.size(0)
@@ -1362,6 +2109,69 @@ def install() -> bool:
             intra_done_ev = dbuf.launch_intra_layer(hc, main_s, capturing)
         elif dbuf is not None and not capturing:
             dbuf.drain_if_pending(main_s)
+            if dbuf.pred_invalidate_all_fn is not None:
+                dbuf.pred_invalidate_all_fn()
+
+        fused_published_cold_mask = False
+        M_route = topk_ids.size(0)
+        dyn_mgr = dyn_box["mgr"]
+        if (
+            fused_remap_enabled
+            and sparse_dma_lib is not None
+            and hasattr(sparse_dma_lib, "launch_fused_remap_presence_cold_mask_i32")
+            and hc.inv_perm_padded.shape[0] == NUM_EXPERTS + 1
+            and topk_ids.is_contiguous()
+            and topk_ids.dtype in (torch.int32, torch.int64)
+            and topk_ids.is_cuda
+        ):
+            mapped_ids = torch.empty(topk_ids.shape, dtype=torch.int32, device=topk_ids.device)
+            is_decode = M_route < dyn_decode_max_m
+            lc_ptr = 0
+            need_fallback_routes = False
+            if dyn_mgr is not None and hc.live_counts is not None:
+                if dyn_mgr.cfg.mode == "presence":
+                    lc_t = getattr(hc, "live_counts" if is_decode else "live_counts_prefill", None)
+                    lc_ptr = lc_t.data_ptr() if lc_t is not None else 0
+                else:
+                    need_fallback_routes = True
+            pb_ptr = 0
+            sq_ptr = 0
+            if use_sparse_dma and hc.sparse_dma is not None and hc.sparse_dma.gpu_seq is not None:
+                pb_ptr = hc.sparse_dma.pinned_dev_ptr
+                sq_ptr = hc.sparse_dma.gpu_seq.data_ptr()
+                fused_published_cold_mask = True
+            fn_fused = (
+                sparse_dma_lib.launch_fused_remap_presence_cold_mask_i32
+                if topk_ids.dtype == torch.int32
+                else sparse_dma_lib.launch_fused_remap_presence_cold_mask_i64
+            )
+            rc = fn_fused(
+                topk_ids.data_ptr(),
+                hc.inv_perm_padded.data_ptr(),
+                mapped_ids.data_ptr(),
+                topk_ids.numel(),
+                NUM_EXPERTS,
+                hc.num_hot,
+                hc.num_cold,
+                lc_ptr,
+                pb_ptr,
+                sq_ptr,
+                main_s.cuda_stream,
+            )
+            if rc != 0:
+                raise RuntimeError(f"[dsv41-fused-remap] L{hc.layer_idx} cudaError={rc}")
+            if need_fallback_routes and dyn_mgr is not None:
+                idx_plus_one = topk_ids.to(dtype=torch.int32).clamp(-1, NUM_EXPERTS - 1).to(torch.long) + 1
+                dyn_mgr.record_routes_gpu(hc, idx_plus_one, is_decode=is_decode)
+        else:
+            topk_ids_i32 = topk_ids.to(dtype=torch.int32)
+            if hc.inv_perm_padded.shape[0] == NUM_EXPERTS + 1:
+                idx_plus_one = topk_ids_i32.clamp(-1, NUM_EXPERTS - 1).to(torch.long) + 1
+                mapped_ids = hc.inv_perm_padded[idx_plus_one].to(topk_ids_i32.dtype)
+                if dyn_mgr is not None and hc.live_counts is not None:
+                    dyn_mgr.record_routes_gpu(hc, idx_plus_one, is_decode=(M_route < dyn_decode_max_m))
+            else:
+                mapped_ids = remap_topk_ids(topk_ids_i32, hc.inv_perm_padded)
 
         if use_cond_dma:
             sp = hc.sparse_dma
@@ -1536,17 +2346,19 @@ def install() -> bool:
             out_c = output
             cold_out = _get_cold_scratch(out_c)
             # 1. Launch 1.5 us GPU cold-expert bitmask kernel BEFORE Hot-HBM MoE
-            rc = sp.lib.launch_cold_mask_kernel(
-                ids_c.data_ptr(),
-                ids_c.numel(),
-                hc.num_hot,
-                hc.num_cold,
-                sp.pinned_dev_ptr,
-                sp.gpu_seq.data_ptr(),
-                main_s.cuda_stream,
-            )
-            if rc != 0:
-                raise RuntimeError(f"[dsv41-sparse-dma] L{hc.layer_idx} mask kernel cudaError={rc}")
+            #    (already published inside fused_remap_presence_cold_mask when DSV41_FUSED_REMAP=1!)
+            if not fused_published_cold_mask:
+                rc = sp.lib.launch_cold_mask_kernel(
+                    ids_c.data_ptr(),
+                    ids_c.numel(),
+                    hc.num_hot,
+                    hc.num_cold,
+                    sp.pinned_dev_ptr,
+                    sp.gpu_seq.data_ptr(),
+                    main_s.cuda_stream,
+                )
+                if rc != 0:
+                    raise RuntimeError(f"[dsv41-sparse-dma] L{hc.layer_idx} mask kernel cudaError={rc}")
             # 2. Hot experts in HBM3e [0 .. K-1] -> runs on 144 SMs overlapped with Grace DMA!
             trtllm_fp4_block_scale_routed_moe(
                 topk_ids=(ids_c, w_c),
@@ -1580,6 +2392,37 @@ def install() -> bool:
                 output=out_c,
                 tune_max_num_tokens=tune_max,
             )
+            # 2b. Deferred Shared-Experts DMA-Overlap: run FP8 shared_experts on the SAME main
+            #     stream inside the SAME captured CUDA graph segment right after hot_moe while
+            #     Copy Engine transfers active cold experts in parallel!
+            dsh = deferred_shared_box[0]
+            sh_out_fused: torch.Tensor | None = None
+            if dsh is not None and dsh[2] == hc.layer_idx:
+                deferred_shared_box[0] = None
+                sh_mod, sh_in, _ = dsh
+                if hc.layer_idx not in deferred_shared_alias_checked:
+                    assert out_c.data_ptr() != sh_in.data_ptr(), (
+                        f"[dsv41-defer-shared] L{hc.layer_idx} output aliases shared_experts_input!"
+                    )
+                    deferred_shared_alias_checked.add(hc.layer_idx)
+                sh_idx = sh_mod._output_idx
+                assert sh_mod._output[sh_idx] is None, (
+                    f"[dsv41-defer-shared] L{hc.layer_idx} shared output slot already populated!"
+                )
+                sh_out_t = sh_mod._layer(sh_in)
+                sh_mod._output[sh_idx] = sh_out_t
+                deferred_shared_stats[0] += 1
+                if (
+                    fused_add3_enabled
+                    and hasattr(sp.lib, "launch_fused_add3_bf16")
+                    and sh_out_t.dtype == torch.bfloat16
+                    and out_c.dtype == torch.bfloat16
+                    and sh_out_t.shape == out_c.shape
+                    and sh_out_t.is_contiguous()
+                    and out_c.is_contiguous()
+                ):
+                    sh_out_fused = sh_out_t
+                    fused_add3_done_box[0] = True
             # 3. Eager break (or direct eager): wait for coherent bitmask on Grace CPU,
             #    cudaMemcpyBatchAsync ONLY active cold experts into HBM slot at 370 GB/s,
             #    skip Cold MoE completely if n_act==0, else run Cold-HBM MoE + out_c.add_!
@@ -1593,6 +2436,11 @@ def install() -> bool:
             w_ids = weak_ref_tensor(ids_c) if (in_cap and weak_ref_tensor is not None) else ids_c
             w_w = weak_ref_tensor(w_c) if (in_cap and weak_ref_tensor is not None) else w_c
             w_out = weak_ref_tensor(out_c) if (in_cap and weak_ref_tensor is not None) else out_c
+            w_sh = (
+                (weak_ref_tensor(sh_out_fused) if (in_cap and weak_ref_tensor is not None) else sh_out_fused)
+                if sh_out_fused is not None
+                else None
+            )
             inter_sz = self.intermediate_size_per_partition
             cw1, cw1s, cw2, cw2s = sp.slot_views
             free_ev = dbuf.free_events[sp.dma_slot]
@@ -1601,70 +2449,292 @@ def install() -> bool:
             free_ev_ptr = free_ev.cuda_event
             done_ev_ptr = done_ev.cuda_event
             bcgc_cls = BreakableCUDAGraphCapture
+            has_ctx_v3 = hasattr(sp.lib, "sparse_ctx_create_v3")
+            has_ctx_api = has_ctx_v3 or hasattr(sp.lib, "sparse_ctx_create")
+            ctx_ptr = (
+                (
+                    sp.lib.sparse_ctx_create_v3(
+                        hc.layer_idx,
+                        sp.pinned_host_ptr,
+                        ctypes.byref(sp.last_seq),
+                        hc.num_cold,
+                        sp.base_src + sp.w1_s,
+                        sp.base_dst + sp.w1_s,
+                        sp.stride_w1,
+                        sp.base_src + sp.w1s_s,
+                        sp.base_dst + sp.w1s_s,
+                        sp.stride_w1s,
+                        sp.base_src + sp.w2_s,
+                        sp.base_dst + sp.w2_s,
+                        sp.stride_w2,
+                        sp.base_src + sp.w2s_s,
+                        sp.base_dst + sp.w2s_s,
+                        sp.stride_w2s,
+                        dma_stream_ptr,
+                        free_ev_ptr,
+                        done_ev_ptr,
+                    )
+                    if has_ctx_v3
+                    else sp.lib.sparse_ctx_create(
+                        sp.pinned_host_ptr,
+                        ctypes.byref(sp.last_seq),
+                        hc.num_cold,
+                        sp.base_src + sp.w1_s,
+                        sp.base_dst + sp.w1_s,
+                        sp.stride_w1,
+                        sp.base_src + sp.w1s_s,
+                        sp.base_dst + sp.w1s_s,
+                        sp.stride_w1s,
+                        sp.base_src + sp.w2_s,
+                        sp.base_dst + sp.w2_s,
+                        sp.stride_w2,
+                        sp.base_src + sp.w2s_s,
+                        sp.base_dst + sp.w2s_s,
+                        sp.stride_w2s,
+                        dma_stream_ptr,
+                        free_ev_ptr,
+                        done_ev_ptr,
+                    )
+                )
+                if (in_cap and has_ctx_api)
+                else None
+            )
+            cold_graph_state: list[object | None] = [None]  # None=uncaptured, CUDAGraph=ready, False=eager fallback
+            if ctx_ptr is not None:
+                cold_graph_keepalive.append(ctx_ptr)
+
+            def _run_cold_moe_eager() -> None:
+                trtllm_fp4_block_scale_routed_moe(
+                    topk_ids=(w_ids, w_w),
+                    routing_bias=None,
+                    hidden_states=w_xq,
+                    hidden_states_scale=w_xs,
+                    gemm1_weights=cw1,
+                    gemm1_weights_scale=cw1s,
+                    gemm1_bias=hc.w1_bias_cold,
+                    gemm1_alpha=hc.gemm1_alpha_cold,
+                    gemm1_beta=hc.gemm1_beta_cold,
+                    gemm1_clamp_limit=hc.gemm1_clamp_cold,
+                    gemm2_weights=cw2,
+                    gemm2_weights_scale=cw2s,
+                    gemm2_bias=hc.w2_bias_cold,
+                    output1_scale_scalar=None,
+                    output1_scale_gate_scalar=None,
+                    output2_scale_scalar=None,
+                    num_experts=global_num_experts,
+                    top_k=topk,
+                    n_group=None,
+                    topk_group=None,
+                    intermediate_size=inter_sz,
+                    local_expert_offset=hc.num_hot,
+                    local_num_experts=hc.num_cold,
+                    routed_scaling_factor=None,
+                    routing_method_type=RoutingMethodType.Renormalize,
+                    do_finalize=True,
+                    enable_pdl=True,
+                    activation_type=act_type,
+                    output=cold_out,
+                    tune_max_num_tokens=tune_max,
+                )
+                if w_sh is not None:
+                    sp.lib.launch_fused_add3_bf16(
+                        w_out.data_ptr(),
+                        cold_out.data_ptr(),
+                        w_sh.data_ptr(),
+                        w_out.numel(),
+                        torch.cuda.current_stream(w_out.device).cuda_stream,
+                    )
+                else:
+                    w_out.add_(cold_out)
 
             def _sparse_cold_step() -> None:
                 if bcgc_cls is not None and bcgc_cls.is_active():
                     # Capture-time pass: prior graph segment did not execute, so never spin!
                     return
                 ms_now = torch.cuda.current_stream(w_out.device)
-                n_act = sp.lib.sparse_dma_wait_and_launch(
-                    sp.pinned_host_ptr,
-                    ctypes.byref(sp.last_seq),
-                    hc.num_cold,
-                    sp.base_src + sp.w1_s,
-                    sp.base_dst + sp.w1_s,
-                    sp.stride_w1,
-                    sp.base_src + sp.w1s_s,
-                    sp.base_dst + sp.w1s_s,
-                    sp.stride_w1s,
-                    sp.base_src + sp.w2_s,
-                    sp.base_dst + sp.w2_s,
-                    sp.stride_w2,
-                    sp.base_src + sp.w2s_s,
-                    sp.base_dst + sp.w2s_s,
-                    sp.stride_w2s,
-                    ms_now.cuda_stream,
-                    dma_stream_ptr,
-                    free_ev_ptr,
-                    done_ev_ptr,
-                )
+                ms_ptr = ms_now.cuda_stream
+                l_idx = hc.layer_idx
+                prof_on = False
+                p_bi = 0
+                if step_prof_enabled:
+                    if l_idx == 0:
+                        step_prof["step"] += 1
+                        if step_prof["prev_ready"]:
+                            pb = 1 - step_prof["buf_idx"]
+                            ev_b = step_prof["ev_b"][pb]
+                            ev_w = step_prof["ev_w"][pb]
+                            ev_c = step_prof["ev_c"][pb]
+                            seen = step_prof["prev_seen"]
+                            if seen[0] and seen[NUM_LAYERS - 1] and ev_c[NUM_LAYERS - 1].query():
+                                step_prof["prev_ready"] = False
+                                pre_enc = pre_dec = dma_enc = dma_dec = cm_enc = cm_dec = 0.0
+                                nz_enc = nz_dec = na_enc = na_dec = 0
+                                p_by_l = [0.0] * NUM_LAYERS
+                                max_dma_ms, max_dma_l = 0.0, -1
+                                na_list = step_prof["prev_n_act"]
+                                for li in range(NUM_LAYERS):
+                                    if not seen[li]:
+                                        continue
+                                    d_ms = ev_b[li].elapsed_time(ev_w[li])
+                                    c_ms = ev_w[li].elapsed_time(ev_c[li]) if na_list[li] > 0 else 0.0
+                                    p_ms = ev_c[li - 1].elapsed_time(ev_b[li]) if (li > 0 and seen[li - 1]) else 0.0
+                                    p_by_l[li] = p_ms
+                                    if d_ms > max_dma_ms:
+                                        max_dma_ms, max_dma_l = d_ms, li
+                                    if li < 20:
+                                        pre_enc += p_ms; dma_enc += d_ms; cm_enc += c_ms
+                                        na_enc += na_list[li]; nz_enc += (1 if na_list[li] > 0 else 0)
+                                    else:
+                                        pre_dec += p_ms; dma_dec += d_ms; cm_dec += c_ms
+                                        na_dec += na_list[li]; nz_dec += (1 if na_list[li] > 0 else 0)
+                                other_enc = [p_by_l[i] for i in range(2, 20) if i != 14 and seen[i]]
+                                avg_other_enc = (sum(other_enc) / len(other_enc)) if other_enc else 0.0
+                                eng_l1 = p_by_l[1] - avg_other_enc
+                                eng_l14 = p_by_l[14] - avg_other_enc
+                                tot_ms = ev_b[0].elapsed_time(ev_c[NUM_LAYERS - 1])
+                                if dyn_cfg.enabled:
+                                    full_step_prof["last_l0_39_ms"] = tot_ms
+                                    full_step_prof["last_l0_39_M"] = step_prof["prev_M"]
+                                dsh_tag = (
+                                    f" | defer_sh={deferred_shared_stats[0]}ovl/{deferred_shared_stats[1]}fb"
+                                    if defer_shared_enabled
+                                    else ""
+                                )
+                                print(
+                                    f"[dsv41-step-prof] M={step_prof['prev_M']} L0..39={tot_ms:.2f}ms | "
+                                    f"attn+hot={pre_enc+pre_dec:.2f}ms (enc={pre_enc:.2f} dec={pre_dec:.2f} eng_d={eng_l1+eng_l14:+.2f}ms[L1={eng_l1:+.2f},L14={eng_l14:+.2f}]) | "
+                                    f"exp_dma={dma_enc+dma_dec:.2f}ms (enc={dma_enc:.2f} dec={dma_dec:.2f} max=L{max_dma_l}:{max_dma_ms:.2f}ms) | "
+                                    f"cold_moe={cm_enc+cm_dec:.2f}ms (enc={cm_enc:.2f} dec={cm_dec:.2f} nz={nz_enc}+{nz_dec}/40) | "
+                                    f"avg_cold={na_enc/20:.1f}e/{na_dec/20:.1f}d{dsh_tag}",
+                                    flush=True,
+                                )
+                        if step_prof["step"] % step_prof_every == 0:
+                            if step_prof["ev_b"] is None:
+                                step_prof["ev_b"] = [[torch.cuda.Event(enable_timing=True) for _ in range(NUM_LAYERS)] for _ in range(2)]
+                                step_prof["ev_w"] = [[torch.cuda.Event(enable_timing=True) for _ in range(NUM_LAYERS)] for _ in range(2)]
+                                step_prof["ev_c"] = [[torch.cuda.Event(enable_timing=True) for _ in range(NUM_LAYERS)] for _ in range(2)]
+                            step_prof["active"] = True
+                            step_prof["cur_M"] = int(w_out.shape[0])
+                            step_prof["cur_seen"] = [False] * NUM_LAYERS
+                            step_prof["cur_n_act"] = [0] * NUM_LAYERS
+                        else:
+                            step_prof["active"] = False
+                    prof_on = step_prof["active"]
+                    p_bi = step_prof["buf_idx"]
+                    if prof_on:
+                        step_prof["ev_b"][p_bi][l_idx].record(ms_now)
+                if dbuf.comp_lib is not None and hc.sparse_comp_ctx:
+                    n_act = dbuf.comp_lib.sparse_comp_ctx_wait_dma_and_unpack(hc.sparse_comp_ctx, ms_ptr)
+                elif ctx_ptr is not None:
+                    n_act = sp.lib.sparse_ctx_wait_and_dma(ctx_ptr, ms_ptr)
+                elif hasattr(sp.lib, "sparse_dma_wait_and_launch_layer"):
+                    n_act = sp.lib.sparse_dma_wait_and_launch_layer(
+                        hc.layer_idx,
+                        sp.pinned_host_ptr,
+                        ctypes.byref(sp.last_seq),
+                        hc.num_cold,
+                        sp.base_src + sp.w1_s,
+                        sp.base_dst + sp.w1_s,
+                        sp.stride_w1,
+                        sp.base_src + sp.w1s_s,
+                        sp.base_dst + sp.w1s_s,
+                        sp.stride_w1s,
+                        sp.base_src + sp.w2_s,
+                        sp.base_dst + sp.w2_s,
+                        sp.stride_w2,
+                        sp.base_src + sp.w2s_s,
+                        sp.base_dst + sp.w2s_s,
+                        sp.stride_w2s,
+                        ms_ptr,
+                        dma_stream_ptr,
+                        free_ev_ptr,
+                        done_ev_ptr,
+                    )
+                else:
+                    n_act = sp.lib.sparse_dma_wait_and_launch(
+                        sp.pinned_host_ptr,
+                        ctypes.byref(sp.last_seq),
+                        hc.num_cold,
+                        sp.base_src + sp.w1_s,
+                        sp.base_dst + sp.w1_s,
+                        sp.stride_w1,
+                        sp.base_src + sp.w1s_s,
+                        sp.base_dst + sp.w1s_s,
+                        sp.stride_w1s,
+                        sp.base_src + sp.w2_s,
+                        sp.base_dst + sp.w2_s,
+                        sp.stride_w2,
+                        sp.base_src + sp.w2s_s,
+                        sp.base_dst + sp.w2s_s,
+                        sp.stride_w2s,
+                        ms_ptr,
+                        dma_stream_ptr,
+                        free_ev_ptr,
+                        done_ev_ptr,
+                    )
                 if n_act < 0:
                     raise RuntimeError(f"[dsv41-sparse-dma] L{hc.layer_idx} cudaError={-n_act}")
+                if prof_on:
+                    step_prof["ev_w"][p_bi][l_idx].record(ms_now)
+                    step_prof["cur_n_act"][l_idx] = n_act
+                    step_prof["cur_seen"][l_idx] = True
+                if sparse_stats_enabled:
+                    sparse_stats[0] += 1
+                    sparse_stats[1] += n_act
+                    sparse_stats[2] += hc.num_cold
+                    if n_act == 0:
+                        sparse_stats[3] += 1
+                    if sparse_stats[0] % 800 == 0:
+                        c_n = sparse_stats[0]
+                        avg_a = sparse_stats[1] / c_n
+                        avg_c = sparse_stats[2] / c_n
+                        z_pct = 100.0 * sparse_stats[3] / c_n
+                        print(
+                            f"[dsv41-sparse-stats] layer_calls={c_n} avg_active_cold={avg_a:.1f}/{avg_c:.1f} "
+                            f"({100.0 * avg_a / max(1.0, avg_c):.1f}% of cold) zero_skip={z_pct:.1f}%",
+                            flush=True,
+                        )
                 if n_act > 0:
-                    trtllm_fp4_block_scale_routed_moe(
-                        topk_ids=(w_ids, w_w),
-                        routing_bias=None,
-                        hidden_states=w_xq,
-                        hidden_states_scale=w_xs,
-                        gemm1_weights=cw1,
-                        gemm1_weights_scale=cw1s,
-                        gemm1_bias=hc.w1_bias_cold,
-                        gemm1_alpha=hc.gemm1_alpha_cold,
-                        gemm1_beta=hc.gemm1_beta_cold,
-                        gemm1_clamp_limit=hc.gemm1_clamp_cold,
-                        gemm2_weights=cw2,
-                        gemm2_weights_scale=cw2s,
-                        gemm2_bias=hc.w2_bias_cold,
-                        output1_scale_scalar=None,
-                        output1_scale_gate_scalar=None,
-                        output2_scale_scalar=None,
-                        num_experts=global_num_experts,
-                        top_k=topk,
-                        n_group=None,
-                        topk_group=None,
-                        intermediate_size=inter_sz,
-                        local_expert_offset=hc.num_hot,
-                        local_num_experts=hc.num_cold,
-                        routed_scaling_factor=None,
-                        routing_method_type=RoutingMethodType.Renormalize,
-                        do_finalize=True,
-                        enable_pdl=True,
-                        activation_type=act_type,
-                        output=cold_out,
-                        tune_max_num_tokens=tune_max,
-                    )
-                    w_out.add_(cold_out)
-                    free_ev.record(ms_now)
+                    cg = cold_graph_state[0]
+                    if cg is not None and cg is not False:
+                        cg.replay()  # type: ignore[union-attr]
+                    elif sparse_cold_graph_enabled and in_cap and cg is None:
+                        try:
+                            if cold_graph_pool_box[0] is None:
+                                cold_graph_pool_box[0] = torch.cuda.graph_pool_handle()
+                            g = torch.cuda.CUDAGraph()
+                            with torch.cuda.graph(g, pool=cold_graph_pool_box[0]):
+                                _run_cold_moe_eager()
+                            g.replay()
+                            cold_graph_state[0] = g
+                            cold_graph_keepalive.append(g)
+                        except Exception as exc:
+                            print(
+                                f"[dsv41-sparse-dma] L{hc.layer_idx} cold-graph capture fallback: {exc}",
+                                flush=True,
+                            )
+                            cold_graph_state[0] = False
+                            _run_cold_moe_eager()
+                    else:
+                        _run_cold_moe_eager()
+                    if dbuf.comp_lib is not None and hc.sparse_comp_ctx:
+                        dbuf.comp_lib.sparse_comp_ctx_record_free(hc.sparse_comp_ctx, ms_ptr)
+                    elif ctx_ptr is not None:
+                        sp.lib.sparse_ctx_record_free(ctx_ptr, ms_ptr)
+                    else:
+                        free_ev.record(ms_now)
+                elif w_sh is not None:
+                    # n_act == 0 (cold skipped): still accumulate deferred shared output!
+                    w_out.add_(w_sh)
+                if prof_on:
+                    step_prof["ev_c"][p_bi][l_idx].record(ms_now)
+                    if l_idx == NUM_LAYERS - 1:
+                        step_prof["prev_M"] = step_prof["cur_M"]
+                        step_prof["prev_n_act"] = list(step_prof["cur_n_act"])
+                        step_prof["prev_seen"] = list(step_prof["cur_seen"])
+                        step_prof["prev_ready"] = True
+                        step_prof["buf_idx"] = 1 - p_bi
+                        step_prof["active"] = False
 
             if in_cap:
                 cap.add_eager(_sparse_cold_step)  # type: ignore[union-attr]

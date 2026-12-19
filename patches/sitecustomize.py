@@ -24,7 +24,7 @@ def _bootstrap() -> None:
         except Exception as exc:
             print(f"[sitecustomize] hot_cold_uva_moe failed: {exc}", file=sys.stderr, flush=True)
 
-    if os.environ.get("DSV41_LPDDR_MLA_KV_GB", "").strip():
+    if os.environ.get("DSV41_LPDDR_MLA_KV_GB", "").strip() or os.environ.get("DSV41_KV_MARGIN_FRACTION", "").strip():
         try:
             import lpddr_mla_kv
 

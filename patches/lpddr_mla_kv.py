@@ -136,7 +136,88 @@ def _compute_two_tier_block_bytes(kv_cache_groups, layout, mode: str) -> tuple[i
     return hbm_bpb, uva_bpb, summary
 
 
+def _install_margin_override() -> bool:
+    margin_frac_str = os.environ.get("DSV41_KV_MARGIN_FRACTION", "").strip()
+    if not margin_frac_str:
+        return False
+    custom_margin_frac = float(margin_frac_str)
+    from vllm.v1.worker import extensible_kv_cache as ekv
+
+    if getattr(ekv, "_dsv41_margin_patched", False):
+        return True
+    orig_measure_kv_cache_bytes = ekv.measure_kv_cache_bytes
+
+    def wrapped_measure_kv_cache_bytes(*args, **kwargs):
+        kwargs["margin_fraction"] = custom_margin_frac
+        return orig_measure_kv_cache_bytes(*args, **kwargs)
+
+    ekv.KV_CACHE_MARGIN_FRACTION = custom_margin_frac
+    ekv.measure_kv_cache_bytes = wrapped_measure_kv_cache_bytes
+    ekv._dsv41_margin_patched = True
+    print(
+        f"[dsv41-lpddr-mla-kv] Overrode ExtensibleKVCache margin_fraction: "
+        f"0.75 -> {custom_margin_frac:.3f}",
+        flush=True,
+    )
+    return True
+
+
+def _install_swa_repack() -> bool:
+    swa_layers_per_group = int(os.environ.get("DSV41_SWA_LAYERS_PER_GROUP", "0"))
+    if swa_layers_per_group <= 0:
+        return False
+    from vllm.v1.core import kv_cache_planning
+    from vllm.v1.core.single_type_kv_cache_manager import SlidingWindowManager
+    from vllm.v1.kv_cache_interface import KVCacheGroup
+
+    if getattr(kv_cache_planning, "_dsv41_swa_repack_patched", False):
+        return True
+    orig_packed_groups = kv_cache_planning._get_packed_kv_cache_groups
+
+    def wrapped_packed_groups(vllm_config, layer_configs):
+        groups = orig_packed_groups(vllm_config, layer_configs)
+        if not groups:
+            return groups
+        has_mla = any(
+            _is_compressed_mla_source_spec(spec, g)
+            for g in groups
+            for spec in g.kv_cache_specs.values()
+        )
+        if not has_mla:
+            return groups
+        new_groups: list[KVCacheGroup] = []
+        swa_buckets: dict[tuple, list[str]] = {}
+        for g in groups:
+            if issubclass(g.manager_cls, SlidingWindowManager):
+                for n in g.layer_names:
+                    lc = layer_configs[n]
+                    key = (lc.manager_cls, lc.manager_config, lc.spec, lc.is_draft)
+                    swa_buckets.setdefault(key, []).append(n)
+            else:
+                new_groups.append(g)
+        swa_groups: list[KVCacheGroup] = []
+        for names in swa_buckets.values():
+            for start in range(0, len(names), swa_layers_per_group):
+                chunk = names[start : start + swa_layers_per_group]
+                swa_groups.append(
+                    KVCacheGroup.from_layers({n: layer_configs[n] for n in chunk})
+                )
+        final_groups = swa_groups + new_groups
+        print(
+            f"[dsv41-lpddr-mla-kv] SWA repacked: {len(groups)} -> {len(final_groups)} groups "
+            f"(swa_groups={len(swa_groups)}, swa_layers_per_group={swa_layers_per_group})",
+            flush=True,
+        )
+        return final_groups
+
+    kv_cache_planning._get_packed_kv_cache_groups = wrapped_packed_groups
+    kv_cache_planning._dsv41_swa_repack_patched = True
+    return True
+
+
 def install() -> bool:
+    _install_margin_override()
+    _install_swa_repack()
     gb_str = os.environ.get("DSV41_LPDDR_MLA_KV_GB", "").strip()
     if not gb_str:
         return False
@@ -154,8 +235,7 @@ def install() -> bool:
     swa_layers_per_group = int(os.environ.get("DSV41_SWA_LAYERS_PER_GROUP", "0"))
 
     from vllm.v1.core import kv_cache_planning
-    from vllm.v1.core.single_type_kv_cache_manager import SlidingWindowManager
-    from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheGroup, KVCacheTensor
+    from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheTensor
     from vllm.v1.worker import utils as wutils
     from vllm.v1.worker.gpu import attn_utils
     from vllm.utils.torch_utils import get_accelerator_view_from_cpu_tensor
@@ -170,54 +250,6 @@ def install() -> bool:
         return orig_num_blocks_of(self, tensor)
 
     KVCacheConfig.num_blocks_of = wrapped_num_blocks_of
-
-    # 2. Optional SWA repacking (`DSV41_SWA_LAYERS_PER_GROUP > 0`, e.g. `7` for nvfp4_ds_mla
-    #    so 43 SWA layers pack into 6 groups of 7 layers = 118,272 B <= 121,856 B!).
-    #    When `swa_layers_per_group <= 0`, keeps stock 4 SWA groups untouched!
-    orig_packed_groups = kv_cache_planning._get_packed_kv_cache_groups
-
-    def wrapped_packed_groups(vllm_config, layer_configs):
-        groups = orig_packed_groups(vllm_config, layer_configs)
-        if not groups or swa_layers_per_group <= 0:
-            return groups
-
-        has_mla = any(
-            _is_compressed_mla_source_spec(spec, g)
-            for g in groups
-            for spec in g.kv_cache_specs.values()
-        )
-        if not has_mla:
-            return groups
-
-        # Merge compatible SWA groups first, then chunk cleanly into `swa_layers_per_group`
-        # so we get minimal remainder groups (e.g. 43 layers / 7 = 7 groups, or 40+3 -> 6+1).
-        new_groups: list[KVCacheGroup] = []
-        swa_buckets: dict[tuple, list[str]] = {}
-        for g in groups:
-            if issubclass(g.manager_cls, SlidingWindowManager):
-                for n in g.layer_names:
-                    lc = layer_configs[n]
-                    key = (lc.manager_cls, lc.manager_config, lc.spec, lc.is_draft)
-                    swa_buckets.setdefault(key, []).append(n)
-            else:
-                new_groups.append(g)
-
-        swa_groups: list[KVCacheGroup] = []
-        for names in swa_buckets.values():
-            for start in range(0, len(names), swa_layers_per_group):
-                chunk = names[start : start + swa_layers_per_group]
-                swa_groups.append(
-                    KVCacheGroup.from_layers({n: layer_configs[n] for n in chunk})
-                )
-        final_groups = swa_groups + new_groups
-        print(
-            f"[dsv41-lpddr-mla-kv] SWA repacked: {len(groups)} -> {len(final_groups)} groups "
-            f"(swa_groups={len(swa_groups)}, swa_layers_per_group={swa_layers_per_group})",
-            flush=True,
-        )
-        return final_groups
-
-    kv_cache_planning._get_packed_kv_cache_groups = wrapped_packed_groups
 
     # 3. Patch get_kv_cache_config_from_groups to split HBM vs UVA layers per layer_name!
     orig_from_groups = kv_cache_planning.get_kv_cache_config_from_groups
