@@ -5155,3 +5155,371 @@ int launch_pack_megamoe_mxfp8_5120_v4ab(
 }
 
 }  // extern "C"
+
+
+// ============================================================================
+// G256 v4af: Fused 32/48-CTA Remap + Presence + ColdMask + SymmBuffer Pack
+// Eliminates standalone pack_megamoe_mask_only_v4ad_kernel (40 launches/step,
+// ~0.40-0.50 ms/step!) when x, x_sf, and shared_l1_acts_sf are zero-copy in SymmBuffer.
+// 100% bit-exact equivalent to fused_remap_presence_cold_mask_multi_kernel +
+// pack_megamoe_mask_only_v4ad_kernel!
+// ============================================================================
+template <typename InT, typename WtT>
+__global__ void fused_remap_pack_megamoe_v4af_kernel(
+    const InT* __restrict__ topk_ids,
+    const int32_t* __restrict__ inv_perm_pad,
+    int32_t* __restrict__ mapped_ids,
+    const WtT* __restrict__ src_w,
+    int64_t* __restrict__ dst_sym_ids,
+    float* __restrict__ dst_sym_w,
+    int num_elems,
+    int num_experts,
+    int num_hot,
+    int num_cold,
+    int32_t* __restrict__ live_counts,
+    uint64_t* __restrict__ pinned_buf,
+    uint64_t* __restrict__ gpu_seq,
+    unsigned int* __restrict__ prev_seen_bits,
+    const uint8_t* __restrict__ pad_mask,
+    int top_k
+) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900)
+    asm volatile("griddepcontrol.launch_dependents;\n" ::: "memory");
+    asm volatile("griddepcontrol.wait;\n" ::: "memory");
+#endif
+    __shared__ int32_t s_inv[MAX_EXPERTS + 1];
+    __shared__ unsigned int s_seen[16];
+    __shared__ unsigned long long smask[4];
+    __shared__ int s_is_last;
+
+    const int table_len = num_experts + 1;
+    for (int e = threadIdx.x; e < table_len; e += blockDim.x) {
+        s_inv[e] = inv_perm_pad[e];
+    }
+    if (threadIdx.x < 13) s_seen[threadIdx.x] = 0U;
+    if (threadIdx.x < 4) smask[threadIdx.x] = 0ULL;
+    __syncthreads();
+
+    const bool do_counts = (live_counts != nullptr);
+    const bool do_cold = (pinned_buf != nullptr);
+    const int stride = gridDim.x * blockDim.x;
+    bool handled_v4 = false;
+
+    if (top_k == 6 &&
+        (num_elems % 6 == 0) &&
+        (((uintptr_t)mapped_ids & 7u) == 0u) &&
+        (((uintptr_t)dst_sym_ids & 15u) == 0u) &&
+        (((uintptr_t)dst_sym_w & 7u) == 0u) &&
+        ((sizeof(InT) == 8 && (((uintptr_t)topk_ids & 15u) == 0u)) ||
+         (sizeof(InT) == 4 && (((uintptr_t)topk_ids & 7u) == 0u)))) {
+        handled_v4 = true;
+        int const num_toks = num_elems / 6;
+        int2* out2 = reinterpret_cast<int2*>(mapped_ids);
+        longlong2* sym_i2 = reinterpret_cast<longlong2*>(dst_sym_ids);
+        float2* sym_w2 = reinterpret_cast<float2*>(dst_sym_w);
+
+        for (int tok = blockIdx.x * blockDim.x + threadIdx.x; tok < num_toks; tok += stride) {
+            int const base = tok * 3;
+            if (pad_mask != nullptr && pad_mask[tok] != 0u) {
+                int2 const neg = make_int2(-1, -1);
+                longlong2 const neg64 = make_longlong2(-1LL, -1LL);
+                float2 const zf = make_float2(0.0f, 0.0f);
+                out2[base + 0] = neg; out2[base + 1] = neg; out2[base + 2] = neg;
+                sym_i2[base + 0] = neg64; sym_i2[base + 1] = neg64; sym_i2[base + 2] = neg64;
+                sym_w2[base + 0] = zf; sym_w2[base + 1] = zf; sym_w2[base + 2] = zf;
+                continue;
+            }
+            int64_t vals[6];
+            if constexpr (sizeof(InT) == 8) {
+                const longlong2* in2 = reinterpret_cast<const longlong2*>(topk_ids);
+                longlong2 const a0 = in2[base + 0];
+                longlong2 const a1 = in2[base + 1];
+                longlong2 const a2 = in2[base + 2];
+                vals[0] = a0.x; vals[1] = a0.y;
+                vals[2] = a1.x; vals[3] = a1.y;
+                vals[4] = a2.x; vals[5] = a2.y;
+            } else {
+                const int2* in2 = reinterpret_cast<const int2*>(topk_ids);
+                int2 const a0 = in2[base + 0];
+                int2 const a1 = in2[base + 1];
+                int2 const a2 = in2[base + 2];
+                vals[0] = a0.x; vals[1] = a0.y;
+                vals[2] = a1.x; vals[3] = a1.y;
+                vals[4] = a2.x; vals[5] = a2.y;
+            }
+            float wv[6];
+            if constexpr (sizeof(WtT) == 4) {
+                const float2* w2 = reinterpret_cast<const float2*>(src_w);
+                float2 const f0 = w2[base + 0];
+                float2 const f1 = w2[base + 1];
+                float2 const f2 = w2[base + 2];
+                wv[0] = f0.x; wv[1] = f0.y;
+                wv[2] = f1.x; wv[3] = f1.y;
+                wv[4] = f2.x; wv[5] = f2.y;
+            } else {
+                int64_t const tbase = (int64_t)tok * 6LL;
+                #pragma unroll
+                for (int j = 0; j < 6; ++j) {
+                    wv[j] = load_ew_as_float<WtT>(src_w, tbase + j);
+                }
+            }
+            int32_t res[6];
+            int64_t hids[6];
+            float hw[6];
+            #pragma unroll
+            for (int j = 0; j < 6; ++j) {
+                int64_t r = vals[j];
+                int clamped = (r < -1) ? -1 : ((r >= (int64_t)num_experts) ? (num_experts - 1) : (int)r);
+                int idx = clamped + 1;
+                int32_t m = s_inv[idx];
+                res[j] = m;
+                bool const is_hot = (m >= 0 && m < num_hot);
+                hids[j] = is_hot ? (int64_t)m : -1LL;
+                hw[j] = is_hot ? wv[j] : 0.0f;
+                if (do_counts) {
+                    unsigned int const bit = 1U << (idx & 31);
+                    if ((s_seen[idx >> 5] & bit) == 0U) {
+                        atomicOr(&s_seen[idx >> 5], bit);
+                    }
+                }
+                if (do_cold && m >= num_hot) {
+                    int c = m - num_hot;
+                    if (c < num_cold) {
+                        unsigned long long const cbit = 1ULL << (c & 63);
+                        if ((smask[c >> 6] & cbit) == 0ULL) {
+                            atomicOr(&smask[c >> 6], cbit);
+                        }
+                    }
+                }
+            }
+            out2[base + 0] = make_int2(res[0], res[1]);
+            out2[base + 1] = make_int2(res[2], res[3]);
+            out2[base + 2] = make_int2(res[4], res[5]);
+            sym_i2[base + 0] = make_longlong2(hids[0], hids[1]);
+            sym_i2[base + 1] = make_longlong2(hids[2], hids[3]);
+            sym_i2[base + 2] = make_longlong2(hids[4], hids[5]);
+            sym_w2[base + 0] = make_float2(hw[0], hw[1]);
+            sym_w2[base + 1] = make_float2(hw[2], hw[3]);
+            sym_w2[base + 2] = make_float2(hw[4], hw[5]);
+        }
+    }
+
+    if (!handled_v4) {
+        for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < num_elems; i += stride) {
+            if (pad_mask != nullptr) {
+                int const tok = (top_k == 6) ? (i / 6) : (i / top_k);
+                if (pad_mask[tok] != 0u) {
+                    mapped_ids[i] = -1;
+                    dst_sym_ids[i] = -1LL;
+                    dst_sym_w[i] = 0.0f;
+                    continue;
+                }
+            }
+            int64_t raw = (int64_t)topk_ids[i];
+            int clamped = (raw < -1) ? -1 : ((raw >= num_experts) ? (num_experts - 1) : (int)raw);
+            int idx = clamped + 1;
+            int32_t m = s_inv[idx];
+            mapped_ids[i] = m;
+            bool const is_hot = (m >= 0 && m < num_hot);
+            dst_sym_ids[i] = is_hot ? (int64_t)m : -1LL;
+            dst_sym_w[i] = is_hot ? load_ew_as_float<WtT>(src_w, (int64_t)i) : 0.0f;
+            if (do_counts) {
+                unsigned int const bit = 1U << (idx & 31);
+                if ((s_seen[idx >> 5] & bit) == 0U) {
+                    atomicOr(&s_seen[idx >> 5], bit);
+                }
+            }
+            if (do_cold && m >= num_hot) {
+                int c = m - num_hot;
+                if (c < num_cold) {
+                    unsigned long long const cbit = 1ULL << (c & 63);
+                    if ((smask[c >> 6] & cbit) == 0ULL) {
+                        atomicOr(&smask[c >> 6], cbit);
+                    }
+                }
+            }
+        }
+    }
+    __syncthreads();
+
+    if (do_counts && threadIdx.x < 13 && s_seen[threadIdx.x] != 0U) {
+        atomicOr(&g_remap_scratch.seen[threadIdx.x], s_seen[threadIdx.x]);
+    }
+    if (do_cold && threadIdx.x < 4 && smask[threadIdx.x] != 0ULL) {
+        atomicOr(&g_remap_scratch.mask[threadIdx.x], smask[threadIdx.x]);
+    }
+    __syncthreads();
+
+    if (threadIdx.x == 0) {
+        __threadfence();
+        unsigned int arrived = atomicAdd(&g_remap_scratch.arrive, 1U) + 1U;
+        s_is_last = (arrived == (unsigned int)gridDim.x) ? 1 : 0;
+    }
+    __syncthreads();
+
+    if (!s_is_last) return;
+
+    if (threadIdx.x < 13) {
+        s_seen[threadIdx.x] = do_counts ? atomicExch(&g_remap_scratch.seen[threadIdx.x], 0U) : 0U;
+    }
+    if (threadIdx.x < 4) {
+        smask[threadIdx.x] = do_cold ? atomicExch(&g_remap_scratch.mask[threadIdx.x], 0ULL) : 0ULL;
+    }
+    if (threadIdx.x == 0) {
+        atomicExch(&g_remap_scratch.arrive, 0U);
+    }
+    __syncthreads();
+
+    if (do_counts) {
+        if (prev_seen_bits != nullptr) {
+            if (threadIdx.x < 13) {
+                unsigned int const cur = s_seen[threadIdx.x];
+                unsigned int const prev = prev_seen_bits[threadIdx.x];
+                prev_seen_bits[threadIdx.x] = cur;
+                s_seen[threadIdx.x] = cur | prev;
+            }
+            __syncthreads();
+        }
+        for (int e = threadIdx.x; e < table_len; e += blockDim.x) {
+            if ((s_seen[e >> 5] >> (e & 31)) & 1U) {
+                live_counts[e] += 1;
+            }
+        }
+    }
+    if (do_cold && threadIdx.x == 0) {
+        pinned_buf[0] = (uint64_t)smask[0];
+        pinned_buf[1] = (uint64_t)smask[1];
+        pinned_buf[2] = (uint64_t)smask[2];
+        pinned_buf[3] = (uint64_t)smask[3];
+        __threadfence_system();
+        uint64_t next_seq = (*gpu_seq) + 1ULL;
+        *gpu_seq = next_seq;
+        *((volatile uint64_t*)&pinned_buf[4]) = next_seq;
+    }
+}
+
+extern "C" {
+
+int launch_fused_remap_pack_megamoe_v4af_i32(
+    const int32_t* topk_ids,
+    const int32_t* inv_perm_pad,
+    int32_t* mapped_ids,
+    const void* src_w,
+    int64_t* dst_sym_ids,
+    float* dst_sym_w,
+    int w_is_fp32,
+    int num_elems,
+    int num_experts,
+    int num_hot,
+    int num_cold,
+    int32_t* live_counts,
+    uint64_t* pinned_buf,
+    uint64_t* gpu_seq,
+    unsigned int* prev_seen_bits,
+    const uint8_t* pad_mask,
+    int top_k,
+    void* main_stream_ptr
+) {
+    if (num_experts <= 0 || num_experts > MAX_EXPERTS) return (int)cudaErrorInvalidValue;
+    if (pinned_buf != nullptr && gpu_seq == nullptr) return (int)cudaErrorInvalidValue;
+    if (top_k <= 0) top_k = 6;
+    cudaStream_t stream = (cudaStream_t)main_stream_ptr;
+    int blocks;
+    if (top_k == 6 && (num_elems % 6 == 0)) {
+        int const num_toks = num_elems / 6;
+        blocks = (num_toks + 255) / 256;
+        if (blocks > 48) blocks = 48;
+        if (blocks < 1) blocks = 1;
+    } else {
+        blocks = (num_elems + 4095) / 4096;
+        if (blocks > 32) blocks = 32;
+        if (blocks < 1) blocks = 1;
+    }
+    cudaLaunchConfig_t cfg = {};
+    cfg.gridDim = dim3((unsigned int)blocks, 1, 1);
+    cfg.blockDim = dim3(256, 1, 1);
+    cfg.stream = stream;
+    cudaLaunchAttribute attr[1];
+    attr[0].id = cudaLaunchAttributeProgrammaticStreamSerialization;
+    attr[0].val.programmaticStreamSerializationAllowed = 1;
+    cfg.attrs = attr;
+    cfg.numAttrs = 1;
+    if (w_is_fp32) {
+        return (int)cudaLaunchKernelEx(
+            &cfg, fused_remap_pack_megamoe_v4af_kernel<int32_t, float>,
+            topk_ids, inv_perm_pad, mapped_ids, reinterpret_cast<const float*>(src_w),
+            dst_sym_ids, dst_sym_w, num_elems, num_experts, num_hot, num_cold,
+            live_counts, pinned_buf, gpu_seq, prev_seen_bits, pad_mask, top_k
+        );
+    } else {
+        return (int)cudaLaunchKernelEx(
+            &cfg, fused_remap_pack_megamoe_v4af_kernel<int32_t, __nv_bfloat16>,
+            topk_ids, inv_perm_pad, mapped_ids, reinterpret_cast<const __nv_bfloat16*>(src_w),
+            dst_sym_ids, dst_sym_w, num_elems, num_experts, num_hot, num_cold,
+            live_counts, pinned_buf, gpu_seq, prev_seen_bits, pad_mask, top_k
+        );
+    }
+}
+
+int launch_fused_remap_pack_megamoe_v4af_i64(
+    const int64_t* topk_ids,
+    const int32_t* inv_perm_pad,
+    int32_t* mapped_ids,
+    const void* src_w,
+    int64_t* dst_sym_ids,
+    float* dst_sym_w,
+    int w_is_fp32,
+    int num_elems,
+    int num_experts,
+    int num_hot,
+    int num_cold,
+    int32_t* live_counts,
+    uint64_t* pinned_buf,
+    uint64_t* gpu_seq,
+    unsigned int* prev_seen_bits,
+    const uint8_t* pad_mask,
+    int top_k,
+    void* main_stream_ptr
+) {
+    if (num_experts <= 0 || num_experts > MAX_EXPERTS) return (int)cudaErrorInvalidValue;
+    if (pinned_buf != nullptr && gpu_seq == nullptr) return (int)cudaErrorInvalidValue;
+    if (top_k <= 0) top_k = 6;
+    cudaStream_t stream = (cudaStream_t)main_stream_ptr;
+    int blocks;
+    if (top_k == 6 && (num_elems % 6 == 0)) {
+        int const num_toks = num_elems / 6;
+        blocks = (num_toks + 255) / 256;
+        if (blocks > 48) blocks = 48;
+        if (blocks < 1) blocks = 1;
+    } else {
+        blocks = (num_elems + 4095) / 4096;
+        if (blocks > 32) blocks = 32;
+        if (blocks < 1) blocks = 1;
+    }
+    cudaLaunchConfig_t cfg = {};
+    cfg.gridDim = dim3((unsigned int)blocks, 1, 1);
+    cfg.blockDim = dim3(256, 1, 1);
+    cfg.stream = stream;
+    cudaLaunchAttribute attr[1];
+    attr[0].id = cudaLaunchAttributeProgrammaticStreamSerialization;
+    attr[0].val.programmaticStreamSerializationAllowed = 1;
+    cfg.attrs = attr;
+    cfg.numAttrs = 1;
+    if (w_is_fp32) {
+        return (int)cudaLaunchKernelEx(
+            &cfg, fused_remap_pack_megamoe_v4af_kernel<int64_t, float>,
+            topk_ids, inv_perm_pad, mapped_ids, reinterpret_cast<const float*>(src_w),
+            dst_sym_ids, dst_sym_w, num_elems, num_experts, num_hot, num_cold,
+            live_counts, pinned_buf, gpu_seq, prev_seen_bits, pad_mask, top_k
+        );
+    } else {
+        return (int)cudaLaunchKernelEx(
+            &cfg, fused_remap_pack_megamoe_v4af_kernel<int64_t, __nv_bfloat16>,
+            topk_ids, inv_perm_pad, mapped_ids, reinterpret_cast<const __nv_bfloat16*>(src_w),
+            dst_sym_ids, dst_sym_w, num_elems, num_experts, num_hot, num_cold,
+            live_counts, pinned_buf, gpu_seq, prev_seen_bits, pad_mask, top_k
+        );
+    }
+}
+
+}  // extern "C"

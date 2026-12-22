@@ -139,11 +139,14 @@ def _compute_two_tier_block_bytes(kv_cache_groups, layout, mode: str) -> tuple[i
 def _install_margin_override() -> bool:
     margin_frac_str = os.environ.get("DSV41_KV_MARGIN_FRACTION", "").strip()
     min_transient_str = os.environ.get("DSV41_MIN_TRANSIENT_GIB", "").strip()
-    if not margin_frac_str and not min_transient_str:
+    max_transient_str = os.environ.get("DSV41_MAX_TRANSIENT_GIB", "").strip()
+    if not margin_frac_str and not min_transient_str and not max_transient_str:
         return False
     custom_margin_frac = float(margin_frac_str) if margin_frac_str else None
     min_transient_gib = float(min_transient_str) if min_transient_str else 0.0
     min_transient_bytes = int(min_transient_gib * (1024 ** 3))
+    max_transient_gib = float(max_transient_str) if max_transient_str else 0.0
+    max_transient_bytes = int(max_transient_gib * (1024 ** 3))
     from vllm.v1.worker import extensible_kv_cache as ekv
 
     if getattr(ekv, "_dsv41_margin_patched", False):
@@ -153,13 +156,22 @@ def _install_margin_override() -> bool:
     def wrapped_measure_kv_cache_bytes(*args, **kwargs):
         if custom_margin_frac is not None:
             kwargs["margin_fraction"] = custom_margin_frac
-        if min_transient_bytes > 0:
+        if min_transient_bytes > 0 or max_transient_bytes > 0:
             cur_growth = int(kwargs.get("torch_reserve_growth_bytes", 0))
-            if cur_growth < min_transient_bytes:
+            peak_alloc = int(kwargs.get("peak_allocated_bytes", 0))
+            if min_transient_bytes > 0 and cur_growth < min_transient_bytes:
                 kwargs["torch_reserve_growth_bytes"] = min_transient_bytes
                 print(
                     f"[dsv41-lpddr-mla-kv] Enforced DSV41_MIN_TRANSIENT_GIB={min_transient_gib:.2f} GiB "
                     f"(was {cur_growth / (1024**3):.2f} GiB) -> prevents warm-ramp expandable_segments thrashing!",
+                    flush=True,
+                )
+            elif max_transient_bytes > 0 and cur_growth > max_transient_bytes:
+                clamped = max(max_transient_bytes, peak_alloc)
+                kwargs["torch_reserve_growth_bytes"] = clamped
+                print(
+                    f"[dsv41-lpddr-mla-kv] Capped DSV41_MAX_TRANSIENT_GIB={clamped / (1024**3):.2f} GiB "
+                    f"(was {cur_growth / (1024**3):.2f} GiB, peak={peak_alloc / (1024**3):.2f} GiB) -> eliminates warmup reservation jitter!",
                     flush=True,
                 )
         return orig_measure_kv_cache_bytes(*args, **kwargs)
@@ -170,7 +182,7 @@ def _install_margin_override() -> bool:
     ekv._dsv41_margin_patched = True
     print(
         f"[dsv41-lpddr-mla-kv] Overrode ExtensibleKVCache margin_fraction={custom_margin_frac}, "
-        f"min_transient_gib={min_transient_gib:.2f}",
+        f"min_transient_gib={min_transient_gib:.2f}, max_transient_gib={max_transient_gib:.2f}",
         flush=True,
     )
     return True

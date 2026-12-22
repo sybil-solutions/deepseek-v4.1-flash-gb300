@@ -236,6 +236,26 @@ def _load_sparse_dma_lib(lib_path: str) -> ctypes.CDLL:
             ctypes.c_void_p, ctypes.c_int, ctypes.c_void_p,
         ]
         lib.launch_fused_remap_presence_cold_mask_union_pad_i64.restype = ctypes.c_int
+    if hasattr(lib, "launch_fused_remap_pack_megamoe_v4af_i32"):
+        _v4af_args = [
+            ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
+            ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
+            ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int,
+            ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
+            ctypes.c_void_p, ctypes.c_int, ctypes.c_void_p,
+        ]
+        lib.launch_fused_remap_pack_megamoe_v4af_i32.argtypes = _v4af_args
+        lib.launch_fused_remap_pack_megamoe_v4af_i32.restype = ctypes.c_int
+    if hasattr(lib, "launch_fused_remap_pack_megamoe_v4af_i64"):
+        _v4af_args64 = [
+            ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
+            ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
+            ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int,
+            ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
+            ctypes.c_void_p, ctypes.c_int, ctypes.c_void_p,
+        ]
+        lib.launch_fused_remap_pack_megamoe_v4af_i64.argtypes = _v4af_args64
+        lib.launch_fused_remap_pack_megamoe_v4af_i64.restype = ctypes.c_int
     if hasattr(lib, "launch_fused_add3_bf16"):
         lib.launch_fused_add3_bf16.argtypes = [
             ctypes.c_void_p,  # dst_ptr (w_out)
@@ -506,13 +526,137 @@ class _PinnedUvaArena:
     Eliminates ~65 GiB of PyTorch power-of-2 pinned caching allocator waste across
     160 per-layer cold expert allocations (89.65 GiB logical -> 89.65 GiB actual,
     instead of 154.5 GiB Shmem!). Every slice is 4096-byte aligned for TMA/C2C.
+
+    When DSV41_ARENA_THP=1 (verified in G258_probe: +3.7% CE-DMA bandwidth,
+    352.0 -> 364.9 GB/s across 40 GiB on GB300 ARM64 512 MB hugepages, zero
+    power-of-2 pinned allocator rounding), allocates via mmap + MADV_HUGEPAGE +
+    MADV_COLLAPSE + cudaHostRegister!
     """
 
     def __init__(self, total_bytes: int, make_uva_fn: Callable[[torch.Tensor], torch.Tensor]):
         self.total_bytes = total_bytes
-        self.cpu_buf = torch.empty(total_bytes, dtype=torch.uint8, device="cpu", pin_memory=True)
+        self._thp_mapping = None
+        self._thp_owner = None
+        self._thp_ptr = 0
+        self.cpu_buf = None
+        if os.environ.get("DSV41_ARENA_THP", "0").strip() == "1":
+            self.cpu_buf = self._alloc_thp_pinned(total_bytes)
+        if self.cpu_buf is None:
+            self.cpu_buf = torch.empty(total_bytes, dtype=torch.uint8, device="cpu", pin_memory=True)
         self.uva_buf = make_uva_fn(self.cpu_buf)
         self.offset = 0
+
+    def _alloc_thp_pinned(self, total_bytes: int) -> torch.Tensor | None:
+        import mmap as _mmap
+        import weakref as _weakref
+        import numpy as _np
+
+        def _read_anon_huge_gib() -> float:
+            try:
+                with open("/proc/meminfo") as _f:
+                    for _line in _f:
+                        if _line.startswith("AnonHugePages:"):
+                            return int(_line.split()[1]) / (1024.0 * 1024.0)
+            except OSError:
+                pass
+            return -1.0
+
+        try:
+            h0 = _read_anon_huge_gib()
+            torch.cuda.empty_cache()
+            free_hbm_before, _tot_hbm = torch.cuda.mem_get_info()
+            hp = 512 * 1024 * 1024  # ARM64 GB300 512 MiB hugepage size
+            alloc_bytes = ((total_bytes + hp - 1) // hp) * hp
+            mapping = _mmap.mmap(-1, alloc_bytes, flags=_mmap.MAP_PRIVATE | _mmap.MAP_ANONYMOUS)
+            # CRITICAL ON GRACE-BLACKWELL (GB300): GPU HBM3e is exposed as NUMA Node 1!
+            # Inside rootless Docker, default seccomp blocks mbind (EPERM), so without a shield
+            # Linux spills 512MB THP allocations onto Node 1 (HBM3e). Temporarily occupying free
+            # GPU HBM3e during pre-fault + MADV_COLLAPSE forces 100% of hugepages onto Node 0
+            # (Grace LPDDR5X), then immediately releases GPU HBM3e after cudaHostRegister!
+            _shield = None
+            _shield_bytes = max(0, int(free_hbm_before) - (2 << 30))
+            if _shield_bytes >= (1 << 30):
+                try:
+                    _shield = torch.empty(_shield_bytes, dtype=torch.uint8, device="cuda")
+                except Exception:
+                    _shield = None
+            try:
+                mapping.madvise(_mmap.MADV_HUGEPAGE)
+                owner = _np.frombuffer(mapping, dtype=_np.uint8)
+                # Pre-fault pages on Node-0 Grace LPDDR5X BEFORE cudaHostRegister so they promote to 512 MB THP!
+                owner[:: _mmap.PAGESIZE] = 0
+                try:
+                    mapping.madvise(25)  # MADV_COLLAPSE (Linux >= 6.1)
+                except OSError:
+                    pass
+                t = torch.from_numpy(owner[:total_bytes])
+                ptr = int(t.data_ptr())
+                rc = torch.cuda.cudart().cudaHostRegister(ptr, alloc_bytes, 0)
+            finally:
+                if _shield is not None:
+                    del _shield
+                    torch.cuda.empty_cache()
+            free_hbm_after, _ = torch.cuda.mem_get_info()
+            hbm_spilled_gib = (free_hbm_before - free_hbm_after) / (1 << 30)
+            if getattr(rc, "value", int(rc)) != 0:
+                print(
+                    f"[dsv41-hot-cold] DSV41_ARENA_THP=1 cudaHostRegister failed (rc={rc}); falling back to pin_memory=True",
+                    flush=True,
+                )
+                del t, owner
+                mapping.close()
+                return None
+            if hbm_spilled_gib > 1.5:
+                print(
+                    f"[dsv41-hot-cold] DSV41_ARENA_THP=1 spilled {hbm_spilled_gib:.2f} GiB onto Node-1 HBM3e; "
+                    f"unregistering and falling back to pin_memory=True!",
+                    flush=True,
+                )
+                torch.cuda.cudart().cudaHostUnregister(ptr)
+                del t, owner
+                mapping.close()
+                return None
+            if not t.is_pinned():
+                print(
+                    "[dsv41-hot-cold] DSV41_ARENA_THP=1 tensor not pinned; falling back to pin_memory=True",
+                    flush=True,
+                )
+                torch.cuda.cudart().cudaHostUnregister(ptr)
+                del t, owner
+                mapping.close()
+                return None
+
+            def _cleanup(_m, _p):
+                try:
+                    torch.cuda.cudart().cudaHostUnregister(_p)
+                except Exception:
+                    pass
+                try:
+                    _m.close()
+                except Exception:
+                    pass
+
+            _fin = _weakref.finalize(owner, _cleanup, mapping, ptr)
+            _fin.atexit = False
+            self._thp_mapping = mapping
+            self._thp_owner = owner
+            self._thp_ptr = ptr
+            _PINNED_KEEPALIVE.append(owner)
+            _PINNED_KEEPALIVE.append(mapping)
+            h1 = _read_anon_huge_gib()
+            print(
+                f"[dsv41-hot-cold] Allocated Node-0 512MB-THP pinned arena: {total_bytes / (1 << 30):.2f} GiB "
+                f"(mapped={alloc_bytes / (1 << 30):.2f} GiB, AnonHugePages {h0:.2f} -> {h1:.2f} GiB "
+                f"[delta={h1 - h0:+.2f} GiB], HBM_spill={hbm_spilled_gib:+.2f} GiB)!",
+                flush=True,
+            )
+            return t
+        except Exception as exc:
+            print(
+                f"[dsv41-hot-cold] DSV41_ARENA_THP=1 failed ({exc}); falling back to pin_memory=True",
+                flush=True,
+            )
+            return None
 
     def alloc_copy_with_span(self, tensor_cpu: torch.Tensor) -> tuple[torch.Tensor, int, int]:
         orig_dtype = tensor_cpu.dtype
@@ -1698,6 +1842,7 @@ def install() -> bool:
     wave1_max_m = int(os.environ.get("DSV41_WAVE1_MAX_M", "10240"))
     wave1_ids_cache: dict[str, object] = {}
     fused_remap_enabled = os.environ.get("DSV41_FUSED_REMAP", "0").strip() == "1"
+    fuse_remap_pack_enabled = os.environ.get("DSV41_FUSE_REMAP_PACK", "0").strip() == "1"
     fi_phase3_end = int(os.environ.get("DSV41_FI_PHASE3_END", "0").strip() or "0")
     if fi_phase3_end > 4096:
         try:
@@ -2349,6 +2494,7 @@ def install() -> bool:
         inter_sz: int,
         use_fused_sh: bool = False,
         main_stream: torch.cuda.Stream | None = None,
+        prepacked_sym: Any = None,
     ) -> bool:
         assert hc.dg_l1 is not None and hc.dg_l2 is not None
         sh_entry = dg_shared_by_layer.get(hc.layer_idx) if use_fused_sh else None
@@ -2460,26 +2606,44 @@ def install() -> bool:
                                         )
                         except Exception:
                             pass
-                rc_pk = sparse_dma_lib.launch_pack_megamoe_mxfp8_5120_v4ab(
-                    _sx_ptr,
-                    _dx_ptr,
-                    _ssf_ptr,
-                    _dsf_ptr,
-                    sh_sf_ptr,
-                    ids_s.data_ptr(),
-                    w_s.data_ptr(),
-                    sym.topk_idx.data_ptr(),
-                    sym.topk_weights.data_ptr(),
-                    mc,
-                    hc.num_hot,
-                    topk,
-                    sh_bm,
-                    sh_sf_stride_k,
-                    1 if w_s.dtype == torch.float32 else 0,
-                    st_ptr,
-                )
-                if rc_pk != 0:
-                    raise RuntimeError(f"[dsv41-v4ab-pack] L{hc.layer_idx} cudaError={rc_pk}")
+                if (
+                    prepacked_sym is sym
+                    and s0 == 0
+                    and mc == m_tot
+                    and _sx_ptr == _dx_ptr
+                    and _ssf_ptr == _dsf_ptr
+                    and sh_sf_ptr == 0
+                ):
+                    _fp_seen = dg_sym_box.setdefault("fuse_remap_pack_layers", set())
+                    if hc.layer_idx not in _fp_seen:
+                        _fp_seen.add(hc.layer_idx)
+                        if len(_fp_seen) in (1, 40):
+                            print(
+                                f"[dsv41-v4af-fuse-remap-pack] FUSED REMAP+PACK ACTIVE (40 fewer launches/step!) "
+                                f"verified on {len(_fp_seen)}/40 layers (L{hc.layer_idx}, K={hc.num_hot}, M={mc})!",
+                                flush=True,
+                            )
+                else:
+                    rc_pk = sparse_dma_lib.launch_pack_megamoe_mxfp8_5120_v4ab(
+                        _sx_ptr,
+                        _dx_ptr,
+                        _ssf_ptr,
+                        _dsf_ptr,
+                        sh_sf_ptr,
+                        ids_s.data_ptr(),
+                        w_s.data_ptr(),
+                        sym.topk_idx.data_ptr(),
+                        sym.topk_weights.data_ptr(),
+                        mc,
+                        hc.num_hot,
+                        topk,
+                        sh_bm,
+                        sh_sf_stride_k,
+                        1 if w_s.dtype == torch.float32 else 0,
+                        st_ptr,
+                    )
+                    if rc_pk != 0:
+                        raise RuntimeError(f"[dsv41-v4ab-pack] L{hc.layer_idx} cudaError={rc_pk}")
             elif xs_c is not None and not do_sh:
                 hot_ids = torch.where(ids_s < hc.num_hot, ids_s, -1)
                 sym.x[:mc].copy_(xq_c[s0:e0])
@@ -3267,6 +3431,7 @@ def install() -> bool:
                 dbuf.pred_invalidate_all_fn()
 
         fused_published_cold_mask = False
+        fused_packed_sym = None
         M_route = topk_ids.size(0)
         dyn_mgr = dyn_box["mgr"]
         if (
@@ -3310,7 +3475,54 @@ def install() -> bool:
                 if (_pad_mask is not None and _pad_mask.is_cuda and _pad_mask.is_contiguous() and _pad_mask.numel() >= M_route)
                 else 0
             )
-            if _pm_ptr != 0 and hasattr(sparse_dma_lib, "launch_fused_remap_presence_cold_mask_union_pad_i32"):
+            _sym_cand = (
+                _DG_SYM_BY_LAYER.get(hc.layer_idx)
+                if (
+                    fuse_remap_pack_enabled
+                    and use_sparse_dma
+                    and hc.dg_l1 is not None
+                    and hc.dg_l2 is not None
+                    and hasattr(sparse_dma_lib, "launch_fused_remap_pack_megamoe_v4af_i32")
+                )
+                else None
+            )
+            if (
+                _sym_cand is not None
+                and M_route <= int(_sym_cand.num_max_tokens_per_rank)
+                and M_route <= dg_hot_max_m
+                and topk_weights.is_cuda
+                and topk_weights.is_contiguous()
+                and topk_weights.dtype in (torch.float32, torch.bfloat16)
+                and tuple(topk_weights.shape) == tuple(topk_ids.shape)
+                and int(_sym_cand.topk_idx.shape[1]) == int(topk_ids.shape[1])
+            ):
+                fn_fp = (
+                    sparse_dma_lib.launch_fused_remap_pack_megamoe_v4af_i32
+                    if topk_ids.dtype == torch.int32
+                    else sparse_dma_lib.launch_fused_remap_pack_megamoe_v4af_i64
+                )
+                rc = fn_fp(
+                    topk_ids.data_ptr(),
+                    hc.inv_perm_padded.data_ptr(),
+                    mapped_ids.data_ptr(),
+                    topk_weights.data_ptr(),
+                    _sym_cand.topk_idx.data_ptr(),
+                    _sym_cand.topk_weights.data_ptr(),
+                    1 if topk_weights.dtype == torch.float32 else 0,
+                    topk_ids.numel(),
+                    NUM_EXPERTS,
+                    hc.num_hot,
+                    hc.num_cold,
+                    lc_ptr,
+                    pb_ptr,
+                    sq_ptr,
+                    ps_ptr,
+                    _pm_ptr,
+                    int(topk_ids.shape[1]),
+                    main_s.cuda_stream,
+                )
+                fused_packed_sym = _sym_cand
+            elif _pm_ptr != 0 and hasattr(sparse_dma_lib, "launch_fused_remap_presence_cold_mask_union_pad_i32"):
                 fn_fused_p = (
                     sparse_dma_lib.launch_fused_remap_presence_cold_mask_union_pad_i32
                     if topk_ids.dtype == torch.int32
@@ -3759,6 +3971,7 @@ def install() -> bool:
                 _did_sh = _run_deepgemm_hot(
                     hc, out_c, xq_c, xs_c, ids_c, w_c, self.intermediate_size_per_partition,
                     use_fused_sh=_can_fuse_sh, main_stream=main_s,
+                    prepacked_sym=fused_packed_sym,
                 )
                 if _did_sh and _dsh_chk is not None:
                     deferred_shared_box[0] = None

@@ -7,16 +7,20 @@
 #     - Interactive & 512K multi-agent serving (DSpark k=5, 152 SMs, Two-Tier HBM3e/Grace FP8 KV
 #       up to 33.8M-83.2M MLA tokens = 64x-159x @ 512K, C=1..196).
 #     - Zero-config Dynamic Hot/Cold Expert Cache (268 hot HBM3e / 116 cold Grace per layer),
-#       40-layer Copy-Engine Prefill DMA, Fast QKV/Engram/MegaGate, and Decode-Block Deprioritization.
+#       HBM-shielded Node-0 512MB ARM64 THP cold arena, 40-layer Copy-Engine Prefill DMA,
+#       zero-HBM energy_hybrid_v2 dense MXFP8, full-range FUSED_MEGA_MHC_FP8 (256..24576),
+#       fast_kv_admission v4, Fast QKV/Engram/MegaGate, and Decode-Block Deprioritization.
 #   SERVE_MODE=throughput:
-#     - Maximum 100% lossless FP8 high-concurrency batch decode (k=0, ALL-HBM3e FP8 KV ~48-52 GiB,
+#     - Maximum 100% lossless FP8 high-concurrency batch decode (k=0, ALL-HBM3e FP8 KV ~49-53 GiB,
 #       MAX_NUM_SEQS=8192 [default] or 10240, 0 preemptions).
-#     - DeepGEMM Hot MegaMoE (with bit-exact bijective DeepGEMM<->TRT-LLM dynamic expert swaps) +
-#       TRT-LLM Cold MoE + Mode-10 Predictive DMA + FF_MODE=3 + Striped Fused LM-Head Argmax +
+#     - HBM-shielded Node-0 512MB ARM64 THP cold arena (365 GB/s CE-DMA, 0 Node-1 HBM spill) +
+#       DeepGEMM Hot MegaMoE + 144-SM TDP-optimal TRT-LLM Cold MoE ([128,6/14] tactics) +
+#       v4af Fused Remap+Pack + Mode-10 Predictive DMA + FF_MODE=3 + Striped Fused LM-Head Argmax +
 #       Mega-mHC FP8 Fusion + fast_kv_admission v4 + CPython _dsv41_worker_prep C extension.
-#     - Automatically selects verified TDP-optimal SMs and safe ramp headroom:
-#         * MAX_NUM_SEQS <= 8192: 152 SMs, 6.00 GiB headroom, 232 hot/L, [1,16,4096,6144,8192] graphs
-#         * MAX_NUM_SEQS >= 9216: 144 SMs (1,300W TDP-optimal), 6.33 GiB headroom, 224 hot/L,
+#     - Automatically selects verified TDP-optimal 144 SMs (RESERVED_SMS=8) and deterministic
+#       transient ceilings (DSV41_MAX_TRANSIENT_GIB) eliminating warmup reservation jitter:
+#         * MAX_NUM_SEQS <= 8192: 144 SMs, 4.42-4.44 GiB transient, 232 hot/L, [1,16,4096,8192] graphs
+#         * MAX_NUM_SEQS >= 9216: 144 SMs, 4.50 GiB transient, 224 hot/L,
 #           [1,16,5120,7680,10240] graphs + Bresenham MegaMoE scheduler
 set -euo pipefail
 
@@ -57,29 +61,31 @@ MAX_NUM_SEQS="${MAX_NUM_SEQS:-$([[ "$SERVE_MODE" == "throughput" ]] && echo 8192
 if [[ "$SERVE_MODE" == "throughput" ]]; then
   IS_10K=$(( MAX_NUM_SEQS >= 9216 ? 1 : 0 ))
   if [[ "$IS_10K" == "1" ]]; then
-    # C=10,240 profile: 144 SMs beats 152 SMs under the 1,300W TDP cap; 6.33 GiB prevents M=12K ramp retries
+    # C=10,240 profile: 144 SMs (16x9 wave-balanced under 1,300W TDP) + [128,6] Cold-BMM + 4.50 GiB deterministic transient cap
     DYNAMIC_HOT_PER_LAYER="${DSV41_DYNAMIC_HOT_PER_LAYER:-224}"
     KV_MARGIN_FRACTION="${DSV41_KV_MARGIN_FRACTION:-0.50}"
     MIN_TRANSIENT_GIB="${DSV41_MIN_TRANSIENT_GIB:-4.50}"
+    MAX_TRANSIENT_GIB="${DSV41_MAX_TRANSIENT_GIB:-4.50}"
     RESERVED_SMS="${FLASHINFER_TRTLLM_MOE_OVERLAP_RESERVED_SMS:-8}"
-    COLD_TACTIC_MAP="${DSV41_COLD_M3_TACTIC_MAP:-176:128,14;160:128,14;144:128,14;128:128,14}"
+    COLD_TACTIC_MAP="${DSV41_COLD_M3_TACTIC_MAP:-176:128,6;160:128,6;144:128,6;128:128,14}"
     PRED_FULL_M="${DSV41_PRED_MODE7_FULL_M:-9728}"
     DECODE_GRAPH_SIZES="${DECODE_GRAPH_SIZES:-1,16,5120,7680,${MAX_NUM_SEQS}}"
     MEGAMOE_CUH="${REPO_DIR}/patches/deepgemm/sm100_fp8_fp4_mega_moe_c10k.cuh"
     USE_BRESENHAM_SCHED="1"
-    DG_CACHE_SUBDIR="dg_jit_v5_c10k"
+    DG_CACHE_SUBDIR="dg_jit_v6_c10k"
   else
-    # C=8,192 profile: 152 SMs, 6.00 GiB headroom, 232 hot/L, [1,16,4096,6144,8192] drain graphs
+    # C=8,192 profile: 144 SMs (beats 152 SMs on 9/9 Cold-BMM shapes & -3.9s 5-pass A/B) + [128,6/14] + 4.44 GiB transient cap
     DYNAMIC_HOT_PER_LAYER="${DSV41_DYNAMIC_HOT_PER_LAYER:-232}"
     KV_MARGIN_FRACTION="${DSV41_KV_MARGIN_FRACTION:-0.45}"
-    MIN_TRANSIENT_GIB="${DSV41_MIN_TRANSIENT_GIB:-4.35}"
-    RESERVED_SMS="${FLASHINFER_TRTLLM_MOE_OVERLAP_RESERVED_SMS:-0}"
-    COLD_TACTIC_MAP="${DSV41_COLD_M3_TACTIC_MAP:-160:128,13;144:128,13;128:128,14;112:128,14}"
+    MIN_TRANSIENT_GIB="${DSV41_MIN_TRANSIENT_GIB:-4.42}"
+    MAX_TRANSIENT_GIB="${DSV41_MAX_TRANSIENT_GIB:-4.44}"
+    RESERVED_SMS="${FLASHINFER_TRTLLM_MOE_OVERLAP_RESERVED_SMS:-8}"
+    COLD_TACTIC_MAP="${DSV41_COLD_M3_TACTIC_MAP:-160:128,14;144:128,6;128:128,14;112:128,14}"
     PRED_FULL_M="${DSV41_PRED_MODE7_FULL_M:-7680}"
-    DECODE_GRAPH_SIZES="${DECODE_GRAPH_SIZES:-1,16,4096,6144,${MAX_NUM_SEQS}}"
+    DECODE_GRAPH_SIZES="${DECODE_GRAPH_SIZES:-1,16,4096,${MAX_NUM_SEQS}}"
     MEGAMOE_CUH="${REPO_DIR}/patches/deepgemm/sm100_fp8_fp4_mega_moe_c8k.cuh"
     USE_BRESENHAM_SCHED="0"
-    DG_CACHE_SUBDIR="dg_jit_v5_c8k"
+    DG_CACHE_SUBDIR="dg_jit_v6_c8k"
   fi
   DYNAMIC_MODE="${DSV41_DYNAMIC_MODE:-union}"
   DYNAMIC_POLL_INTERVAL="${DSV41_DYNAMIC_POLL_INTERVAL:-16}"
@@ -106,14 +112,16 @@ else
   LPDDR_KV_GB="${DSV41_LPDDR_MLA_KV_GB:-165}"
   KV_MARGIN_FRACTION="${DSV41_KV_MARGIN_FRACTION:-0.35}"
   MIN_TRANSIENT_GIB="${DSV41_MIN_TRANSIENT_GIB:-}"
+  MAX_TRANSIENT_GIB="${DSV41_MAX_TRANSIENT_GIB:-}"
   RESERVED_SMS="${FLASHINFER_TRTLLM_MOE_OVERLAP_RESERVED_SMS:-0}"
   PREFILL_DMA_MIN_M="${DSV41_PREFILL_DMA_MIN_M:-2048}"
   SPARSE_DMA_MIN_M="${DSV41_SPARSE_DMA_MIN_M:-24}"
   MAX_COLD="${DSV41_MAX_COLD:-128}"
   CPU_OFFLOAD_GB="${CPU_OFFLOAD_GB:-120}"
-  DG_CACHE_SUBDIR="dg_jit_v5_agent"
+  DG_CACHE_SUBDIR="dg_jit_v6_agent"
 fi
 KV_TIER_MODE="${DSV41_KV_TIER_MODE:-dense_idx_hbm}"
+ARENA_THP="${DSV41_ARENA_THP:-1}"
 
 mkdir -p "$CACHE_DIR" "$CACHE_DIR/$DG_CACHE_SUBDIR"
 test -d "$MODEL_DIR" || {
@@ -132,6 +140,9 @@ fi
 if [[ -n "${MIN_TRANSIENT_GIB:-}" ]]; then
   EXTRA_ARGS+=(-e "DSV41_MIN_TRANSIENT_GIB=${MIN_TRANSIENT_GIB}")
 fi
+if [[ -n "${MAX_TRANSIENT_GIB:-}" ]]; then
+  EXTRA_ARGS+=(-e "DSV41_MAX_TRANSIENT_GIB=${MAX_TRANSIENT_GIB}")
+fi
 if [[ "$HOT_COLD_PLAN" != "dynamic" && "$HOT_COLD_PLAN" != "auto" ]]; then
   test -f "$HOT_COLD_PLAN" || {
     echo "ERROR: Static placement file not found: $HOT_COLD_PLAN" >&2
@@ -144,9 +155,17 @@ else
   CONTAINER_PLAN="$HOT_COLD_PLAN"
 fi
 
-# Common v5 EngineCore / KV hygiene (zero extra HBM)
+# Common v6 EngineCore / KV / Arena hygiene (zero extra HBM)
+DG_INCLUDE="/usr/local/lib/python3.14/dist-packages/vllm/third_party/deep_gemm/include/deep_gemm"
 EXTRA_ARGS+=(
+  --mount "type=bind,src=${REPO_DIR}/patches/deepgemm/sm100_mega_mhc_epilogue_fi.cuh,dst=${DG_INCLUDE}/epilogue/sm100_mega_mhc.cuh,readonly"
+  --mount "type=bind,src=${REPO_DIR}/patches/deepgemm/sm100_mega_mhc_impl_ef.cuh,dst=${DG_INCLUDE}/impls/sm100_mega_mhc.cuh,readonly"
+  -e "DG_JIT_CACHE_DIR=/root/.cache/${DG_CACHE_SUBDIR}"
+  -e "DSV41_ARENA_THP=${ARENA_THP}"
   -e "FLASHINFER_TRTLLM_MOE_OVERLAP_RESERVED_SMS=${RESERVED_SMS}"
+  -e "DSV41_MXFP8_DENSE_MODE=energy_hybrid_v2"
+  -e "DSV41_MXFP8_DENSE_MIN_M=1536"
+  -e "DSV41_FAST_KV_ADMISSION=1"
   -e "DSV41_FAST_KV_DECODE=1"
   -e "DSV41_DEPRIORITIZE_DECODE_BLOCKS=1"
   -e "DSV41_EC_GC_TUNE=1"
@@ -163,6 +182,7 @@ if [[ "$SPARSE_DECODE_DMA" == "1" ]]; then
     -e "DSV41_DEFER_SHARED_OVERLAP=1"
     -e "DSV41_FUSED_ADD3=1"
     -e "DSV41_FUSED_REMAP=1"
+    -e "DSV41_FUSE_REMAP_PACK=1"
     -e "DSV41_FUSE_SHARED_QUANT=1"
     -e "DSV41_FAST_QKV_NORM_QUANT=1"
     -e "DSV41_FAST_ENGRAM=1"
@@ -181,15 +201,10 @@ fi
 
 VLLM_MODE_ARGS=()
 if [[ "$SERVE_MODE" == "throughput" ]]; then
-  DG_INCLUDE="/usr/local/lib/python3.14/dist-packages/vllm/third_party/deep_gemm/include/deep_gemm"
   EXTRA_ARGS+=(
-    --mount "type=bind,src=${REPO_DIR}/patches/deepgemm/sm100_mega_mhc_epilogue_fi.cuh,dst=${DG_INCLUDE}/epilogue/sm100_mega_mhc.cuh,readonly"
-    --mount "type=bind,src=${REPO_DIR}/patches/deepgemm/sm100_mega_mhc_impl_ef.cuh,dst=${DG_INCLUDE}/impls/sm100_mega_mhc.cuh,readonly"
     --mount "type=bind,src=${MEGAMOE_CUH},dst=${DG_INCLUDE}/impls/sm100_fp8_fp4_mega_moe.cuh,readonly"
     --mount "type=bind,src=${REPO_DIR}/patches/deepgemm/sm100_bf16_gemm_lmh_argmax.cuh,dst=${DG_INCLUDE}/impls/sm100_bf16_gemm.cuh,readonly"
-    -e "DG_JIT_CACHE_DIR=/root/.cache/${DG_CACHE_SUBDIR}"
     -e "DSV41_EMBED_UVA=1"
-    -e "DSV41_FAST_KV_ADMISSION=1"
     -e "DSV41_DYNAMIC_DMA_WEIGHTED=1"
     -e "DSV41_DYNAMIC_DECODE_MAX_M=${MAX_NUM_SEQS}"
     -e "DSV41_FUSED_MEGA_MHC_FP8=1"
@@ -199,8 +214,6 @@ if [[ "$SERVE_MODE" == "throughput" ]]; then
     -e "DSV41_FUSED_MEGA_MHC_FP8_ATTN_SKIP_BF16=1"
     -e "DSV41_PREFILL_CHUNK_SIZE=1"
     -e "VLLM_SPARSE_INDEXER_MAX_DECODE_LOGITS_MB=512"
-    -e "DSV41_MXFP8_DENSE_MODE=energy_hybrid_v2"
-    -e "DSV41_MXFP8_DENSE_MIN_M=1536"
     -e "DSV41_SAMPLER_CHUNK_SIZE=2048"
     -e "DSV41_SAMPLER_LIVE_CHUNK_SIZE=${MAX_NUM_SEQS}"
     -e "DSV41_FAST_GREEDY_ARGMAX=1"
@@ -259,6 +272,13 @@ if [[ "$SERVE_MODE" == "throughput" ]]; then
     --compilation-config "{\"prefill_cudagraph_capture_token_sizes\":[],\"cudagraph_decoder_replay\":false,\"decode_cudagraph_capture_request_sizes\":[${DECODE_GRAPH_SIZES}],\"max_decode_cudagraph_capture_requests\":${MAX_NUM_SEQS},\"max_decode_cudagraph_capture_tokens\":${MAX_NUM_SEQS}}"
   )
 else
+  EXTRA_ARGS+=(
+    -e "DSV41_FUSED_MEGA_MHC_FP8=1"
+    -e "DSV41_FUSED_MEGA_MHC_FP8_MIN_M=256"
+    -e "DSV41_FUSED_MEGA_MHC_FP8_MAX_M=24576"
+    -e "DSV41_FUSED_MEGA_MHC_FP8_CAPTURE_ONLY=0"
+    -e "DSV41_FUSED_MEGA_MHC_FP8_ATTN_SKIP_BF16=1"
+  )
   if [[ "$SPARSE_DECODE_DMA" == "1" ]]; then
     EXTRA_ARGS+=(
       -e "DSV41_FAST_ENGRAM_PREL0_CAP=24576"
