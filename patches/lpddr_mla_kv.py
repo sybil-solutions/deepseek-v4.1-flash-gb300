@@ -138,9 +138,12 @@ def _compute_two_tier_block_bytes(kv_cache_groups, layout, mode: str) -> tuple[i
 
 def _install_margin_override() -> bool:
     margin_frac_str = os.environ.get("DSV41_KV_MARGIN_FRACTION", "").strip()
-    if not margin_frac_str:
+    min_transient_str = os.environ.get("DSV41_MIN_TRANSIENT_GIB", "").strip()
+    if not margin_frac_str and not min_transient_str:
         return False
-    custom_margin_frac = float(margin_frac_str)
+    custom_margin_frac = float(margin_frac_str) if margin_frac_str else None
+    min_transient_gib = float(min_transient_str) if min_transient_str else 0.0
+    min_transient_bytes = int(min_transient_gib * (1024 ** 3))
     from vllm.v1.worker import extensible_kv_cache as ekv
 
     if getattr(ekv, "_dsv41_margin_patched", False):
@@ -148,15 +151,26 @@ def _install_margin_override() -> bool:
     orig_measure_kv_cache_bytes = ekv.measure_kv_cache_bytes
 
     def wrapped_measure_kv_cache_bytes(*args, **kwargs):
-        kwargs["margin_fraction"] = custom_margin_frac
+        if custom_margin_frac is not None:
+            kwargs["margin_fraction"] = custom_margin_frac
+        if min_transient_bytes > 0:
+            cur_growth = int(kwargs.get("torch_reserve_growth_bytes", 0))
+            if cur_growth < min_transient_bytes:
+                kwargs["torch_reserve_growth_bytes"] = min_transient_bytes
+                print(
+                    f"[dsv41-lpddr-mla-kv] Enforced DSV41_MIN_TRANSIENT_GIB={min_transient_gib:.2f} GiB "
+                    f"(was {cur_growth / (1024**3):.2f} GiB) -> prevents warm-ramp expandable_segments thrashing!",
+                    flush=True,
+                )
         return orig_measure_kv_cache_bytes(*args, **kwargs)
 
-    ekv.KV_CACHE_MARGIN_FRACTION = custom_margin_frac
+    if custom_margin_frac is not None:
+        ekv.KV_CACHE_MARGIN_FRACTION = custom_margin_frac
     ekv.measure_kv_cache_bytes = wrapped_measure_kv_cache_bytes
     ekv._dsv41_margin_patched = True
     print(
-        f"[dsv41-lpddr-mla-kv] Overrode ExtensibleKVCache margin_fraction: "
-        f"0.75 -> {custom_margin_frac:.3f}",
+        f"[dsv41-lpddr-mla-kv] Overrode ExtensibleKVCache margin_fraction={custom_margin_frac}, "
+        f"min_transient_gib={min_transient_gib:.2f}",
         flush=True,
     )
     return True

@@ -1,61 +1,68 @@
-# Tuning & Operations Guide
+# Tuning & Operations Guide (`v5`)
 
-## Environment Variables Reference
+## Serving Profiles (`SERVE_MODE`)
 
-### Hot/Cold MoE & Dynamic Expert Cache (`patches/hot_cold_uva_moe.py`, `patches/dynamic_expert_cache.py`)
-
-| Variable | Default | Description |
-|---|---:|---|
-| `DSV41_HOT_COLD_PLAN` | `dynamic` | `dynamic` / `auto` for zero-config self-adapting cache, or path to a static JSON placement file (`{"vram_experts_by_layer": [...], "lpddr_experts_by_layer": [...]}`) |
-| `DSV41_DYNAMIC_EXPERT_CACHE` | `0` (`1` if plan=`dynamic`) | Set `1` to enable live dynamic swapping even when seeding from a static JSON plan |
-| `DSV41_DYNAMIC_HOT_PER_LAYER` | `268` | Hot experts kept in HBM3e per layer in `dynamic` mode (`268 × 40 = 10,720` hot / `116` cold per layer). Reduce to `256` (`10,240`) to free `~9.0 GiB` HBM for more KV blocks |
-| `DSV41_DYNAMIC_POLL_INTERVAL` | `16` | Steady-state steps between async GPU→CPU counter snapshots |
-| `DSV41_DYNAMIC_FAST_START_STEPS` | `48` | Initial steps using fast-start polling (`4` steps) and higher swap budget (`64`/step) for rapid cold-start convergence |
-| `DSV41_DYNAMIC_EMA_DECAY` | `0.80` | Exponential decay applied per snapshot (lower = faster domain switching, higher = smoother) |
-| `DSV41_DYNAMIC_HYSTERESIS` | `1.25` | Minimum `cold_ema / hot_ema` ratio required to trigger a swap (prevents thrashing) |
-| `DSV41_DYNAMIC_MAX_SWAPS_PER_STEP` | `16` | Steady-state swap rate cap per step (`16 × ~105 µs ≈ 1.7 ms` max) |
-| `DSV41_LOAD_HBM_LAYERS` | `23` | Number of leading layers kept in HBM during `load_weights` (remaining layers stage in pageable CPU RAM until per-layer swizzling) |
-
-### Copy-Engine DMA Transport
-
-| Variable | Default | Description |
-|---|---:|---|
-| `DSV41_PREFILL_DMA_PREFETCH` | `1` | Enable ALL-40L double-buffered `370.6 GB/s` Copy-Engine DMA prefetch for eager prefill |
-| `DSV41_PREFILL_DMA_MIN_M` | `2048` | Minimum token count `M` to activate double-buffered prefill DMA |
-| `DSV41_SPARSE_DECODE_DMA` | auto (`1` if `.so` exists) | Enable Breakable-FULL CUDA 13.2 `cudaMemcpyBatchAsync` active-only cold DMA |
-| `DSV41_SPARSE_DMA_MIN_M` | `96` | Minimum token count `M` (`C >= 16` at `k=5`) for Breakable-FULL Sparse Batch DMA; smaller `M` uses zero-sync monolithic FULL CUDA graphs |
-| `DSV41_DECODE_DMA_MIN_M` | `0` (`900` if no `.so`) | Pure-Python intra-layer whole-layer DMA fallback threshold when `libsparse_batch_dma.so` is not used |
-
-### Two-Tier FP8 MLA KV Cache (`patches/lpddr_mla_kv.py`)
-
-| Variable | Default | Description |
-|---|---:|---|
-| `DSV41_LPDDR_MLA_KV_GB` | `165` | Grace LPDDR5X UVA budget in GB (`165` → `887.8K` raw / `263.8K` net blocks = `33.8M` tokens, `18.63 GiB` HBM). Lower to `140` if you want `+2.8 GiB` extra HBM headroom |
-| `DSV41_KV_TIER_MODE` | `dense_idx_hbm` | `dense_idx_hbm` (recommended), `all_idx_hbm`, or `mla_only` |
-| `DSV41_SWA_LAYERS_PER_GROUP` | `0` | `0` keeps vLLM's stock 4 SWA groups (`11, 11, 11, 10` layers) |
+| Setting | `SERVE_MODE=agent` (Default) | `SERVE_MODE=throughput` (`C=8,192`) | `SERVE_MODE=throughput` (`C=10,240`) |
+|---|---|---|---|
+| **Best For** | Interactive chat, coding, 512K multi-agent swarms (`C=1..196`) | Maximum single-pass real wall (`<100 s` / `42K tok/s`) & peak (`54.3K tok/s`) | Maximum sustained client decode (`45.3K tok/s` / `2.716M` TPM) |
+| **Speculative Decoding** | DSpark `k=5` (`fp8` draft lm_head) | `k=0` (disabled) | `k=0` (disabled) |
+| **Active SMs (`RESERVED_SMS`)** | `152` (`0`) | `152` (`0`) | **`144` (`8`)** — `1,300 W` TDP-optimal |
+| **Hot MoE Engine** | TRT-LLM MXFP4 (`268` hot/L) | DeepGEMM MegaMoE (`232` hot/L) | DeepGEMM MegaMoE + Bresenham (`224` hot/L) |
+| **KV Cache Tier** | Two-Tier HBM3e + `165 GB` Grace UVA (`33.8M` tok) | ALL-HBM3e FP8 (`~48 GiB`, `~265K` blks) | ALL-HBM3e FP8 (`~52 GiB`, `~290K` blks) |
+| **Safe Transient Headroom** | `KV_MARGIN=0.35` | `KV_MARGIN=0.45`, `MIN_TRANSIENT=4.35` (`>=6.00 GiB`) | `KV_MARGIN=0.50`, `MIN_TRANSIENT=4.50` (`>=6.33 GiB`) |
+| **Decode CUDA Graphs** | `[1..196]` (`max_tokens=1176`) | `[1,16,4096,6144,8192]` | `[1,16,5120,7680,10240]` |
 
 ---
 
-## Tuning Profiles
+## Key Environment Variables
 
-### 1. Default Balanced (Best All-Around — Interactive + High Concurrency)
-- `DSV41_HOT_COLD_PLAN=dynamic`, `DSV41_DYNAMIC_HOT_PER_LAYER=268`, `DSV41_LPDDR_MLA_KV_GB=165`, `libsparse_batch_dma.so` compiled (`DSV41_SPARSE_DMA_MIN_M=96`).
-- Zero pre-profiling, ~6.6 GiB free HBM safety headroom, 33.8M KV tokens (`64.4× @ 512K`), adapts automatically across coding, prose, reasoning, and agent swarms.
+### Hot/Cold MoE & Zero-Config Dynamic Cache (`patches/hot_cold_uva_moe.py`, `patches/dynamic_expert_cache.py`)
 
-### 2. Maximum KV Capacity (~120–158× 512K Contexts)
-- Lower `DSV41_DYNAMIC_HOT_PER_LAYER=256` (frees `~9 GiB` HBM) and set `--max-num-batched-tokens 16384` (halves transient SWA/prefill reservation) with `DSV41_LPDDR_MLA_KV_GB=175`.
-- Yields `~600K–650K` net Full-Attention blocks (`~77M–83M` KV tokens).
+| Variable | Default (`agent` / `throughput`) | Description |
+|---|---|---|
+| `DSV41_HOT_COLD_PLAN` | `dynamic` | `dynamic`/`auto` for zero-config self-adapting cache, or path to a custom static JSON placement file (`{"vram_experts_by_layer": [...], "lpddr_experts_by_layer": [...]}`) |
+| `DSV41_DYNAMIC_HOT_PER_LAYER` | `268` / `232` (`C=8K`) / `224` (`C=10K`) | Hot experts kept in HBM3e per layer in `dynamic` mode (`17.93 MiB`/expert × 40 layers = `0.70 GiB` per expert/L). Keep multiples of `16` in `[208, 240]` for DeepGEMM `BM=192` throughput mode |
+| `DSV41_DYNAMIC_MODE` | `presence` / `union` | `presence` counts distinct steps touched; `union` tracks `P(t OR t-1)` matching predictive DMA bytes |
+| `DSV41_DYNAMIC_HYSTERESIS` | `1.80` / `1.22` | Minimum `cold_ema / hot_ema` ratio required before triggering a swap |
+| `DSV41_DYNAMIC_MAX_SWAPS_PER_STEP` | `8` / `12` | Steady-state swap rate cap per step (`~105–110 µs`/expert) |
+| `DSV41_DYNAMIC_MAX_TOTAL_SWAPS` | `0` (unlimited) | Optional hard cap on total swaps after convergence (e.g., `600` for steady multi-agent workloads) |
+| `FLASHINFER_TRTLLM_MOE_OVERLAP_RESERVED_SMS` | `0` (`152` SMs) / `8` (`144` SMs @ `C=10K`) | Reserved SMs; keep `8` at `C=10,240` to maximize boost clocks under GB300's `1,300 W` TDP cap |
 
-### 3. Pure-Python / Zero-Binary Mode
-- Do not build `libsparse_batch_dma.so` (or set `DSV41_SPARSE_DECODE_DMA=0`).
-- `scripts/serve.sh` automatically falls back to `DSV41_DECODE_DMA_MIN_M=900`, running 100% pure Python with monolithic FULL CUDA graphs across all batch sizes and ALL-40L Copy-Engine prefill prefetch.
+### Copy-Engine DMA & SM103a Native Kernels (`patches/sparse_batch_dma.cu`)
+
+| Variable | Default | Description |
+|---|---|---|
+| `DSV41_SPARSE_DECODE_DMA` | auto (`1` if `libsparse_batch_dma.so` exists) | Enables Breakable-FULL active-only cold DMA, 32-CTA `FusedRemap`, `FusedAdd3`, and SM103a fused QKV/Engram/Argmax |
+| `DSV41_PRED_PREFETCH_MODE` | `0` (`agent`) / `10` (`throughput`) | `10` enables per-phase (`enc=68` / `dec=74`) predictive layer-to-layer prefetch with live-`M` drain gating |
+| `DSV41_FUSED_FINALIZE_MODE` | `0` (`agent`) / `3` (`throughput`) | `3` enables fused cold-expert finalize kernel for high-`M` batches (`M >= 1536`) |
+| `DSV41_PREFILL_DMA_MAX_LAYER` | `40` | Number of layers using double-buffered Copy-Engine prefill prefetch (keep `40` for full-depth prefill overlap!) |
+
+### KV Cache & Safe Ramp Headroom (`patches/lpddr_mla_kv.py`)
+
+| Variable | Default (`agent` / `C=8K` / `C=10K`) | Description |
+|---|---|---|
+| `DSV41_LPDDR_MLA_KV_GB` | `165` / `0` / `0` | Grace LPDDR5X UVA KV budget in GB (`0` = ALL-HBM3e FP8 KV) |
+| `DSV41_KV_TIER_MODE` | `dense_idx_hbm` | Keeps dense-scan MXFP4 Lightning Indexer K layers in HBM3e while tiering MLA KV + candidate indexers + SWA to Grace |
+| `DSV41_KV_MARGIN_FRACTION` | `0.35` / `0.45` / `0.50` | ExtensibleKVCache safety margin fraction |
+| `DSV41_MIN_TRANSIENT_GIB` | unset / `4.35` / `4.50` | Minimum transient activation floor before KV commitment |
+
+---
+
+## Hard Operational Laws (Measured on GB300)
+
+1. **Never drop transient headroom below `6.00 GiB` (`C=8,192`) or `6.33 GiB` (`C=10,240`) with `--max-num-batched-tokens 12288`:**
+   Post-warmup lazy cold CUDA graphs (`DSV41_SPARSE_COLD_GRAPH=1`) allocate after `ExtensibleKVCache` commits KV blocks. Dropping below `6.00 / 6.33 GiB` starves TRT-LLM's `M=12,288` eager ramp workspace and triggers thousands of PyTorch `expandable_segments` allocation retries during prefill ramps.
+2. **Never compile `sparse_batch_dma.cu` with `--use_fast_math`:**
+   Use exact `-gencode=arch=compute_103a,code=sm_103a` (as in `scripts/build_sparse_dma.sh`) to preserve 100% bit-exact greedy equivalence.
+3. **Never touch `DSV41_PREFILL_DMA_MAX_LAYER` below `40` in `agent` mode:**
+   Dropping decoder layers off prefill DMA increases warm `C=196` TTFT by `~6 s`.
 
 ---
 
 ## Rootless Docker & Troubleshooting
 
-- **Rootless Docker:** Export `DOCKER_CONTEXT=rootless` and pass `--device "nvidia.com/gpu=<GPU-UUID>"` via `GPU_DEVICE="nvidia.com/gpu=<UUID>"` if CDI requires an explicit device UUID.
-- **Startup OOM during `profile_adaptive_verification`:** Lower `DSV41_LPDDR_MLA_KV_GB` by `15–20` GB (e.g. `145`, saving `~2.3 GiB` HBM) or lower `DSV41_DYNAMIC_HOT_PER_LAYER` from `268` → `260` (saving `~5.6 GiB` HBM).
+- **Rootless Docker:** Export `DOCKER_CONTEXT=rootless` and set `GPU_DEVICE="nvidia.com/gpu=<GPU-UUID>"` if CDI requires an explicit device UUID.
+- **Maximum KV Capacity (`agent` mode, up to `158×` 512K contexts):** Lower `DSV41_DYNAMIC_HOT_PER_LAYER=256` (frees `~9 GiB` HBM), keep `--max-num-batched-tokens 16384`, and set `DSV41_LPDDR_MLA_KV_GB=175`.
 - **Check NUMA Node-1 spillover after boot:**
   ```bash
   grep -E "MemFree|Shmem:" /sys/devices/system/node/node0/meminfo /sys/devices/system/node/node1/meminfo
@@ -65,4 +72,4 @@
   ```bash
   docker logs -f deepseek-v41-gb300 | grep dsv41-dyn-cache
   ```
-  Watch `window_hot_hit` climb toward `95–99%+` within the first few seconds of any new workload.
+- **Pure-Python / Zero-Binary Mode:** If you skip `./scripts/build_sparse_dma.sh`, `scripts/serve.sh` detects the missing `.so` files and runs cleanly in pure-Python mode with monolithic CUDA graphs and Copy-Engine prefill DMA.

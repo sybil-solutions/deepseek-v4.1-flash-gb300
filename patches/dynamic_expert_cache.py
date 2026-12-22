@@ -19,6 +19,7 @@ Completely decoupled from any offline traces or pre-fed placement JSON:
 
 from __future__ import annotations
 
+import json
 import os
 from dataclasses import dataclass
 from typing import Any
@@ -44,8 +45,23 @@ class DynamicCacheConfig:
     cooldown_snaps: int = 2
     log_interval_swaps: int = 64
     seed_prior: float = 0.0
-    mode: str = "routes"  # "routes" (log1p route counts) or "presence" (per-step binary steps_touched)
+    mode: str = "routes"  # "routes", "presence" (steps_touched), or "union" (Mode-1 P(t OR t-1)!)
     ignore_prefill: bool = False
+    min_snap_touches: int = 0  # Freeze EMA/swaps during low-concurrency drain snapshots
+    dma_weighted: bool = False  # Weight candidate priority by layer cold-miss ratio!
+    min_m: int = 0  # Freeze EMA/swaps when live_m < min_m (prevents drain swap thrashing!)
+    max_total_swaps: int = 0  # Optional hard cap on total swaps once converged (0 = unlimited)
+    # G200/G202: Late-only adaptive controller (Astra Round-37 Rank #1):
+    # Activates only when avg distinct cold experts/layer >= late_cold_thresh (late decode saturation),
+    # cutting EMA half-life 133 -> 43.4 steps while keeping cooldown & eligibility durations invariant!
+    late_adapt: bool = False
+    late_cold_thresh: float = 75.0
+    late_poll_interval: int = 8
+    late_ema_decay: float = 0.88
+    late_hysteresis: float = 1.16
+    late_max_swaps_per_step: int = 4
+    freeze_after_step: int = 0  # Stop executing swaps after this step (0 = never freeze)
+    dump_profile_json: str = ""  # Optional path to atomically dump native 40x384 union/late counts
 
     @classmethod
     def from_env(cls) -> "DynamicCacheConfig":
@@ -67,6 +83,18 @@ class DynamicCacheConfig:
             seed_prior=float(os.environ.get("DSV41_DYNAMIC_SEED_PRIOR", "0.0")),
             mode=os.environ.get("DSV41_DYNAMIC_MODE", "routes").strip().lower(),
             ignore_prefill=os.environ.get("DSV41_DYNAMIC_IGNORE_PREFILL", "0").strip() == "1",
+            min_snap_touches=int(os.environ.get("DSV41_DYNAMIC_MIN_SNAP_TOUCHES", "0")),
+            dma_weighted=os.environ.get("DSV41_DYNAMIC_DMA_WEIGHTED", "0").strip() == "1",
+            min_m=int(os.environ.get("DSV41_DYNAMIC_MIN_M", "0")),
+            max_total_swaps=int(os.environ.get("DSV41_DYNAMIC_MAX_TOTAL_SWAPS", "0")),
+            late_adapt=os.environ.get("DSV41_DYNAMIC_LATE_ADAPT", "0").strip() == "1",
+            late_cold_thresh=float(os.environ.get("DSV41_DYNAMIC_LATE_COLD_THRESH", "75.0")),
+            late_poll_interval=int(os.environ.get("DSV41_DYNAMIC_LATE_POLL_INTERVAL", "8")),
+            late_ema_decay=float(os.environ.get("DSV41_DYNAMIC_LATE_EMA_DECAY", "0.88")),
+            late_hysteresis=float(os.environ.get("DSV41_DYNAMIC_LATE_HYSTERESIS", "1.16")),
+            late_max_swaps_per_step=int(os.environ.get("DSV41_DYNAMIC_LATE_MAX_SWAPS", "4")),
+            freeze_after_step=int(os.environ.get("DSV41_DYNAMIC_FREEZE_AFTER_STEP", "0")),
+            dump_profile_json=os.environ.get("DSV41_DYNAMIC_DUMP_PROFILE_JSON", "").strip(),
         )
 
 
@@ -99,6 +127,7 @@ class DynamicExpertCacheManager:
         # Index 0 = -1 sentinel, e+1 = original expert ID e. Static-shape & CUDA-graph safe!
         self.counts_gpu = torch.zeros((2, num_layers, num_experts + 1), dtype=torch.int32, device=device)
         self.step_scratch_gpu = torch.zeros((num_layers, num_experts + 1), dtype=torch.int32, device=device)
+        self.prev_seen_gpu = torch.zeros((num_layers, 16), dtype=torch.int32, device=device)
         self.ones_buf = torch.ones(262144, dtype=torch.int32, device=device)
         self.counts_cpu_pinned = torch.zeros(
             (2, num_layers, num_experts + 1), dtype=torch.int32, device="cpu", pin_memory=is_cuda
@@ -115,6 +144,13 @@ class DynamicExpertCacheManager:
         )
         self.snap_event = torch.cuda.Event() if is_cuda else None
         self.snap_pending = False
+        self._window_saw_low_m = False
+        self._snap_was_low_m = False
+        self._last_snap_step = 0
+        self._snap_window_steps = max(1, cfg.poll_interval)
+        self._late_active = False
+        self._last_avg_cold_per_layer = 0.0
+        self._active_hysteresis = cfg.hysteresis
 
         # Host-side per-layer state
         self.layers: dict[int, Any] = {}
@@ -123,18 +159,32 @@ class DynamicExpertCacheManager:
         self.inv_perm: dict[int, list[int]] = {}
         self.ema = torch.zeros((num_layers, num_experts), dtype=torch.float32)
         self.last_swap_snap = torch.full((num_layers, num_experts), -1000, dtype=torch.int32)
+        self.last_swap_step = torch.full((num_layers, num_experts), -100000, dtype=torch.int32)
 
         # Reusable 1-expert HBM staging buffers (~18.8 MB total, lazily allocated on first register)
         self.tmp_w1: torch.Tensor | None = None
         self.tmp_w1s: torch.Tensor | None = None
         self.tmp_w2: torch.Tensor | None = None
         self.tmp_w2s: torch.Tensor | None = None
+        # Optional DeepGEMM <-> TRT-LLM exact bijective permutation tables for live DG-Hot swaps
+        self.dg_bijection: dict[str, torch.Tensor] | None = None
+        self.tmp_dg_w1_out: torch.Tensor | None = None
+        self.tmp_dg_w1s_out: torch.Tensor | None = None
+        self.tmp_dg_w2_out: torch.Tensor | None = None
+        self.tmp_dg_w2s_out: torch.Tensor | None = None
 
         # Pending swap queue: list of (gain, layer_idx, hot_slot, cold_slot, hot_e, cold_e)
         self.pending_swaps: list[tuple[float, int, int, int, int, int]] = []
         self.step_count = 0
         self.snap_count = 0
         self.total_swaps = 0
+        self._prof_union_counts = torch.zeros((num_layers, num_experts), dtype=torch.int64)
+        self._prof_late_union_counts = torch.zeros((num_layers, num_experts), dtype=torch.int64)
+        self._prof_steps = 0
+        self._prof_late_steps = 0
+        self._prof_snaps = 0
+        self._prof_late_snaps = 0
+        self._prof_freeze_logged = False
         self._last_logged_swaps = 0
         self._last_hit_rate = 0.0
         # Optional lossless-archive re-packer when paired with 3-bit / 2-bit cold transport
@@ -142,11 +192,17 @@ class DynamicExpertCacheManager:
         self.comp_n2c_arr: Any | None = None
         # Optional callback(layer_idx) to invalidate predictive DMA history after a swap
         self.on_layer_swapped: Any | None = None
+        # Preferred fine-grained callback(layer_idx, cold_slot) preserving unaffected expert history
+        self.on_slot_swapped: Any | None = None
 
     def set_cold_compressor(self, pack_fn: Any, n2c_arr: Any) -> None:
         """Enable lossless-archive re-packing of evicted cold experts for 3-bit / 2-bit transport."""
         self.comp_pack_fn = pack_fn
         self.comp_n2c_arr = n2c_arr
+
+    def set_dg_bijection(self, bij: dict[str, torch.Tensor]) -> None:
+        """Register bit-exact DeepGEMM <-> TRT-LLM bijective permutation maps for live DG-Hot swaps."""
+        self.dg_bijection = bij
 
     def register_layer(self, hc: Any, hot_ids: list[int], cold_ids: list[int]) -> None:
         """Bind a HotColdLayerState to the dynamic manager and build its pinned CPU views."""
@@ -165,6 +221,7 @@ class DynamicExpertCacheManager:
         hc.live_counts = self.counts_gpu[0, lidx]
         hc.live_counts_prefill = self.counts_gpu[1, lidx]
         hc.live_step_scratch = self.step_scratch_gpu[lidx]
+        hc.live_prev_seen = self.prev_seen_gpu[lidx]
 
         # Build zero-copy pinned CPU tensor views directly into arena.cpu_buf (cold_cpu_pack)
         # so swaps use Hardware Copy Engine cudaMemcpyAsync (370.6 GB/s) and stay coherent with UVA!
@@ -183,10 +240,21 @@ class DynamicExpertCacheManager:
 
         # Lazily allocate ONE single-expert staging scratch (~18.8 MB total HBM, shared by all layers!)
         if self.tmp_w1 is None and hc.num_hot > 0:
-            self.tmp_w1 = torch.empty_like(hc.w1_hot[0])
-            self.tmp_w1s = torch.empty_like(hc.w1s_hot[0])
-            self.tmp_w2 = torch.empty_like(hc.w2_hot[0])
-            self.tmp_w2s = torch.empty_like(hc.w2s_hot[0])
+            if getattr(hc, "dg_l1", None) is not None and getattr(hc, "dg_l2", None) is not None:
+                cw1_cpu, cw1s_cpu, cw2_cpu, cw2s_cpu = self.cold_cpu_views[lidx]
+                self.tmp_w1 = torch.empty(cw1_cpu[0].shape, dtype=cw1_cpu.dtype, device=self.device)
+                self.tmp_w1s = torch.empty(cw1s_cpu[0].shape, dtype=cw1s_cpu.dtype, device=self.device)
+                self.tmp_w2 = torch.empty(cw2_cpu[0].shape, dtype=cw2_cpu.dtype, device=self.device)
+                self.tmp_w2s = torch.empty(cw2s_cpu[0].shape, dtype=cw2s_cpu.dtype, device=self.device)
+                self.tmp_dg_w1_out = torch.empty_like(self.tmp_w1)
+                self.tmp_dg_w1s_out = torch.empty_like(self.tmp_w1s)
+                self.tmp_dg_w2_out = torch.empty_like(self.tmp_w2)
+                self.tmp_dg_w2s_out = torch.empty_like(self.tmp_w2s)
+            else:
+                self.tmp_w1 = torch.empty_like(hc.w1_hot[0])
+                self.tmp_w1s = torch.empty_like(hc.w1s_hot[0])
+                self.tmp_w2 = torch.empty_like(hc.w2_hot[0])
+                self.tmp_w2s = torch.empty_like(hc.w2s_hot[0])
 
     def record_routes_gpu(
         self, hc: Any, idx_plus_one: torch.Tensor, is_decode: bool = True
@@ -216,8 +284,11 @@ class DynamicExpertCacheManager:
     def _process_snapshot(self) -> None:
         """Update decode-weighted EMAs from completed pinned snapshot and queue beneficial swaps."""
         self.snap_count += 1
+        snap_now = self.snap_count
         dec_all = self.counts_cpu_pinned[0, :, 1:].float()  # [L, E] decode routes (M <= 1176)
         pre_all = self.counts_cpu_pinned[1, :, 1:].float()  # [L, E] prefill routes (M > 1176)
+        dec_sums = dec_all.sum(dim=1).tolist()
+        pre_sums = pre_all.sum(dim=1).tolist()
         total_routes = 0.0
         hot_routes = 0.0
         candidates: list[tuple[float, int, int, int, int, int]] = []
@@ -225,65 +296,132 @@ class DynamicExpertCacheManager:
         hyst = self.cfg.hysteresis
         min_cold = self.cfg.min_cold_ema
         cooldown = self.cfg.cooldown_snaps
+        ignore_pre = self.cfg.ignore_prefill
+        base_poll = max(1, self.cfg.poll_interval)
+        win_steps = max(1, self._snap_window_steps)
+        min_touches = float(self.cfg.min_snap_touches)
+        is_presence = self.cfg.mode in ("presence", "union")
+        dma_weighted = self.cfg.dma_weighted
+
+        # G200/G202 Late-Only Adaptive Controller: measure live avg cold experts touched/layer/step
+        if self.cfg.late_adapt and is_presence:
+            cold_sum_tot = 0.0
+            n_act_layers = 0
+            for lidx_m, hc_m in self.layers.items():
+                if hc_m.num_hot <= 0 or hc_m.num_cold <= 0:
+                    continue
+                if float(dec_sums[lidx_m]) <= 0.0:
+                    continue
+                d_m = dec_all[lidx_m].tolist()
+                cold_m = self.perm[lidx_m][hc_m.num_hot:]
+                cold_sum_tot += sum(d_m[e] for e in cold_m)
+                n_act_layers += 1
+            if n_act_layers > 0:
+                avg_c = cold_sum_tot / (float(win_steps) * float(n_act_layers))
+                self._last_avg_cold_per_layer = avg_c
+                prev_late = self._late_active
+                if not self._late_active and avg_c >= self.cfg.late_cold_thresh:
+                    self._late_active = True
+                elif self._late_active and avg_c < max(0.0, self.cfg.late_cold_thresh - 10.0):
+                    self._late_active = False
+                if self._late_active != prev_late:
+                    print(
+                        f"[dsv41-dyn-late] step={self.step_count} late_adapt={'ON' if self._late_active else 'OFF'} "
+                        f"(avg_cold/L={avg_c:.1f}, thresh={self.cfg.late_cold_thresh:.1f}, "
+                        f"poll={self.cfg.late_poll_interval if self._late_active else self.cfg.poll_interval}, "
+                        f"ema={self.cfg.late_ema_decay if self._late_active else self.cfg.ema_decay}, "
+                        f"hyst={self.cfg.late_hysteresis if self._late_active else self.cfg.hysteresis})",
+                        flush=True,
+                    )
+            if self._late_active:
+                decay = self.cfg.late_ema_decay
+                hyst = self.cfg.late_hysteresis
+                if min_touches > 0.0:
+                    min_touches = min_touches * (float(win_steps) / float(base_poll))
+        self._active_hysteresis = hyst
+        cooldown_steps = cooldown * base_poll
+        use_step_cd = self.cfg.late_adapt
 
         for lidx, hc in self.layers.items():
             K = hc.num_hot
             C = hc.num_cold
             if K <= 0 or C <= 0:
                 continue
-            d_dec = dec_all[lidx]
-            d_pre = pre_all[lidx]
-            dec_sum = float(d_dec.sum().item())
-            pre_sum = float(d_pre.sum().item())
+            dec_sum = float(dec_sums[lidx])
+            pre_sum = 0.0 if ignore_pre else float(pre_sums[lidx])
             if dec_sum <= 0.0 and pre_sum <= 0.0:
                 continue
-            if self.cfg.ignore_prefill and dec_sum <= 0.0:
+            if ignore_pre and dec_sum <= 0.0:
                 continue
-            if self.cfg.ignore_prefill:
-                pre_sum = 0.0
+            if min_touches > 0.0 and (dec_sum + pre_sum) < min_touches:
+                continue
+            d_dec = dec_all[lidx]
+            d_pre = pre_all[lidx]
             order = self.perm[lidx]
             hot_ids = order[:K]
             cold_ids = order[K:]
 
             # Measure live HBM hot-hit rate (prefer decode hit rate when decode is active)
             if dec_sum > 0.0:
-                total_routes += dec_sum
-                hot_routes += float(d_dec[hot_ids].sum().item())
+                d_dec_lst = d_dec.tolist()
+                layer_tot = dec_sum
+                layer_hot = sum(d_dec_lst[e] for e in hot_ids)
+                total_routes += layer_tot
+                hot_routes += layer_hot
             else:
-                total_routes += pre_sum
-                hot_routes += float(d_pre[hot_ids].sum().item())
+                d_pre_lst = d_pre.tolist()
+                layer_tot = pre_sum
+                layer_hot = sum(d_pre_lst[e] for e in hot_ids)
+                total_routes += layer_tot
+                hot_routes += layer_hot
+            layer_weight = (1.0 + 3.0 * max(0.0, 1.0 - layer_hot / max(1.0, layer_tot))) if dma_weighted else 1.0
 
             # In `presence` mode, d_dec/d_pre are ALREADY per-step distinct expert touches!
             # In `routes` mode, log1p approximates distinct presence from raw route counts.
-            comb = torch.zeros_like(d_dec)
-            if dec_sum > 0.0:
-                ld = d_dec if self.cfg.mode == "presence" else torch.log1p(d_dec)
-                ld_s = float(ld.sum().item())
-                if ld_s > 0.0:
-                    comb.add_(ld / ld_s, alpha=0.85 if pre_sum > 0.0 else 1.0)
-            if pre_sum > 0.0:
-                lp = d_pre if self.cfg.mode == "presence" else torch.log1p(d_pre)
-                lp_s = float(lp.sum().item())
-                if lp_s > 0.0:
-                    comb.add_(lp / lp_s, alpha=0.15 if dec_sum > 0.0 else 1.0)
+            if is_presence:
+                if dec_sum > 0.0 and pre_sum <= 0.0:
+                    comb = d_dec * (1.0 / dec_sum)
+                elif pre_sum > 0.0 and dec_sum <= 0.0:
+                    comb = d_pre * (1.0 / pre_sum)
+                else:
+                    comb = d_dec * (0.85 / dec_sum) + d_pre * (0.15 / pre_sum)
+            else:
+                comb = torch.zeros_like(d_dec)
+                if dec_sum > 0.0:
+                    ld = torch.log1p(d_dec)
+                    ld_s = float(ld.sum().item())
+                    if ld_s > 0.0:
+                        comb.add_(ld, alpha=(0.85 if pre_sum > 0.0 else 1.0) / ld_s)
+                if pre_sum > 0.0:
+                    lp = torch.log1p(d_pre)
+                    lp_s = float(lp.sum().item())
+                    if lp_s > 0.0:
+                        comb.add_(lp, alpha=(0.15 if dec_sum > 0.0 else 1.0) / lp_s)
 
             w = min(1.0, (dec_sum + 0.25 * pre_sum) / 128.0)
-            self.ema[lidx].mul_(decay).add_(comb, alpha=(1.0 - decay) * w)
+            eff_alpha = (1.0 - decay) * w
+            ema_t = self.ema[lidx]
+            ema_t.mul_(1.0 - eff_alpha).add_(comb, alpha=eff_alpha)
 
-            ema_l = self.ema[lidx]
-            cd_l = self.last_swap_snap[lidx]
+            # Single bulk .tolist() per layer eliminates 30,720 per-element .item() calls (~25ms -> <0.4ms)!
+            ema_l = ema_t.tolist()
+            if use_step_cd:
+                cd_l = self.last_swap_step[lidx].tolist()
+                cd_lim = self.step_count - cooldown_steps
+            else:
+                cd_l = self.last_swap_snap[lidx].tolist()
+                cd_lim = snap_now - cooldown
 
             # Gather eligible hot slots (ascending EMA) and cold slots (descending EMA)
             hot_elig = [
-                (float(ema_l[e].item()), slot, e)
+                (ema_l[e], slot, e)
                 for slot, e in enumerate(hot_ids)
-                if (self.snap_count - int(cd_l[e].item())) >= cooldown
+                if cd_l[e] <= cd_lim
             ]
             cold_elig = [
-                (float(ema_l[e].item()), slot, e)
+                (ema_l[e], slot, e)
                 for slot, e in enumerate(cold_ids)
-                if (self.snap_count - int(cd_l[e].item())) >= cooldown
-                and float(ema_l[e].item()) >= min_cold
+                if cd_l[e] <= cd_lim and ema_l[e] >= min_cold
             ]
             if not hot_elig or not cold_elig:
                 continue
@@ -292,13 +430,57 @@ class DynamicExpertCacheManager:
 
             # Pair hottest cold experts against coldest hot experts strictly above hysteresis
             for (h_ema, h_slot, h_e), (c_ema, c_slot, c_e) in zip(hot_elig, cold_elig):
-                if c_ema > max(min_cold, h_ema * hyst):
-                    candidates.append((c_ema - h_ema, lidx, h_slot, c_slot, h_e, c_e))
+                if c_ema > (h_ema * hyst if h_ema * hyst > min_cold else min_cold):
+                    candidates.append(((c_ema - h_ema) * layer_weight, lidx, h_slot, c_slot, h_e, c_e))
                 else:
                     break
 
         if total_routes > 0.0:
             self._last_hit_rate = 100.0 * hot_routes / total_routes
+
+        if self.cfg.dump_profile_json and sum(dec_sums) > 0.0:
+            dec_i64 = self.counts_cpu_pinned[0, :, 1:].to(torch.int64)
+            self._prof_union_counts.add_(dec_i64)
+            self._prof_steps += win_steps
+            self._prof_snaps += 1
+            # Compute live average cold touches/layer/step to isolate late-decode saturation regime
+            cold_tot_p = 0.0
+            n_lay_p = 0
+            for lidx_p, hc_p in self.layers.items():
+                if hc_p.num_hot > 0 and hc_p.num_cold > 0 and dec_sums[lidx_p] > 0.0:
+                    d_p = dec_all[lidx_p].tolist()
+                    cold_tot_p += sum(d_p[e] for e in self.perm[lidx_p][hc_p.num_hot:])
+                    n_lay_p += 1
+            avg_c_p = cold_tot_p / max(1.0, float(win_steps) * float(max(1, n_lay_p)))
+            if avg_c_p >= 60.0:
+                self._prof_late_union_counts.add_(dec_i64)
+                self._prof_late_steps += win_steps
+                self._prof_late_snaps += 1
+            if self._prof_snaps <= 3 or (self._prof_snaps % 8 == 0):
+                try:
+                    tmp_p = self.cfg.dump_profile_json + ".tmp"
+                    payload = {
+                        "step": int(self.step_count),
+                        "snaps": int(self._prof_snaps),
+                        "steps": int(self._prof_steps),
+                        "late_snaps": int(self._prof_late_snaps),
+                        "late_steps": int(self._prof_late_steps),
+                        "last_avg_cold_per_layer": round(avg_c_p, 2),
+                        "total_swaps": int(self.total_swaps),
+                        "mode": self.cfg.mode,
+                        "hot_k": [int(self.layers[l].num_hot) if l in self.layers else 0 for l in range(self.num_layers)],
+                        "current_hot_ids": [
+                            list(self.perm[l][: self.layers[l].num_hot]) if l in self.layers else []
+                            for l in range(self.num_layers)
+                        ],
+                        "union_counts": self._prof_union_counts.tolist(),
+                        "late_union_counts": self._prof_late_union_counts.tolist(),
+                    }
+                    with open(tmp_p, "w") as _pf:
+                        json.dump(payload, _pf)
+                    os.replace(tmp_p, self.cfg.dump_profile_json)
+                except Exception as _pe:
+                    print(f"[dsv41-dyn-cache] WARNING: dump_profile_json failed: {_pe}", flush=True)
 
         candidates.sort(key=lambda x: x[0], reverse=True)
         # Always replace pending_swaps (even when empty) so stale swaps from an earlier
@@ -325,6 +507,7 @@ class DynamicExpertCacheManager:
 
         swapped = 0
         dirty_layers: set[int] = set()
+        swapped_slots: list[tuple[int, int]] = []
         repack_jobs: list[tuple[Any, int]] = []
         remaining: list[tuple[float, int, int, int, int, int]] = []
 
@@ -342,26 +525,59 @@ class DynamicExpertCacheManager:
             ema_l = self.ema[lidx]
             h_cur = float(ema_l[expected_he].item())
             c_cur = float(ema_l[expected_ce].item())
-            if c_cur <= max(self.cfg.min_cold_ema, h_cur * self.cfg.hysteresis):
+            if c_cur <= max(self.cfg.min_cold_ema, h_cur * self._active_hysteresis):
                 continue
 
             cw1_cpu, cw1s_cpu, cw2_cpu, cw2s_cpu = self.cold_cpu_views[lidx]
-            # 4 in-place tensor swaps (~105 us total via 370.6 GB/s Copy Engine H2D/D2H!)
-            self.tmp_w1.copy_(hc.w1_hot[hi], non_blocking=True)
-            hc.w1_hot[hi].copy_(cw1_cpu[cj], non_blocking=True)
-            cw1_cpu[cj].copy_(self.tmp_w1, non_blocking=True)
+            if getattr(hc, "dg_l1", None) is not None and getattr(hc, "dg_l2", None) is not None:
+                bij = self.dg_bijection
+                assert bij is not None and self.tmp_dg_w1_out is not None
+                # Bit-exact bijective DeepGEMM (HBM) <-> TRT-LLM (Grace pinned arena) swap (~110 us/expert!)
+                dg_w1_hi = hc.dg_l1[0][hi].view(torch.uint8)
+                dg_w1s_hi = hc.dg_l1[1].transpose(-1, -2)[hi].view(torch.uint8).reshape(-1)
+                dg_w2_hi = hc.dg_l2[0][hi].view(torch.uint8)
+                dg_w2s_hi = hc.dg_l2[1].transpose(-1, -2)[hi].view(torch.uint8).reshape(-1)
 
-            self.tmp_w1s.copy_(hc.w1s_hot[hi], non_blocking=True)  # type: ignore[union-attr]
-            hc.w1s_hot[hi].copy_(cw1s_cpu[cj], non_blocking=True)
-            cw1s_cpu[cj].copy_(self.tmp_w1s, non_blocking=True)  # type: ignore[arg-type]
+                # w1: row bijection
+                self.tmp_w1.copy_(cw1_cpu[cj], non_blocking=True)
+                torch.index_select(dg_w1_hi, 0, bij["dg_to_trt_w1"], out=self.tmp_dg_w1_out.view(torch.uint8))
+                cw1_cpu[cj].copy_(self.tmp_dg_w1_out, non_blocking=True)
+                torch.index_select(self.tmp_w1.view(torch.uint8), 0, bij["trt_to_dg_w1"], out=dg_w1_hi)
 
-            self.tmp_w2.copy_(hc.w2_hot[hi], non_blocking=True)  # type: ignore[union-attr]
-            hc.w2_hot[hi].copy_(cw2_cpu[cj], non_blocking=True)
-            cw2_cpu[cj].copy_(self.tmp_w2, non_blocking=True)  # type: ignore[arg-type]
+                # w1s: exact flat byte bijection (UTCCP + 8-row interleave <-> nvfp4_block_scale_interleave)
+                self.tmp_w1s.copy_(cw1s_cpu[cj], non_blocking=True)  # type: ignore[union-attr]
+                torch.index_select(dg_w1s_hi, 0, bij["dg_to_trt_w1s"], out=self.tmp_dg_w1s_out.view(torch.uint8).reshape(-1))  # type: ignore[union-attr]
+                cw1s_cpu[cj].copy_(self.tmp_dg_w1s_out, non_blocking=True)  # type: ignore[arg-type]
+                torch.index_select(self.tmp_w1s.view(torch.uint8).reshape(-1), 0, bij["trt_to_dg_w1s"], out=dg_w1s_hi)  # type: ignore[union-attr]
 
-            self.tmp_w2s.copy_(hc.w2s_hot[hi], non_blocking=True)  # type: ignore[union-attr]
-            hc.w2s_hot[hi].copy_(cw2s_cpu[cj], non_blocking=True)
-            cw2s_cpu[cj].copy_(self.tmp_w2s, non_blocking=True)  # type: ignore[arg-type]
+                # w2: row bijection
+                self.tmp_w2.copy_(cw2_cpu[cj], non_blocking=True)  # type: ignore[union-attr]
+                torch.index_select(dg_w2_hi, 0, bij["dg_to_trt_w2"], out=self.tmp_dg_w2_out.view(torch.uint8))  # type: ignore[union-attr]
+                cw2_cpu[cj].copy_(self.tmp_dg_w2_out, non_blocking=True)  # type: ignore[arg-type]
+                torch.index_select(self.tmp_w2.view(torch.uint8), 0, bij["trt_to_dg_w2"], out=dg_w2_hi)  # type: ignore[union-attr]
+
+                # w2s: exact flat byte bijection
+                self.tmp_w2s.copy_(cw2s_cpu[cj], non_blocking=True)  # type: ignore[union-attr]
+                torch.index_select(dg_w2s_hi, 0, bij["dg_to_trt_w2s"], out=self.tmp_dg_w2s_out.view(torch.uint8).reshape(-1))  # type: ignore[union-attr]
+                cw2s_cpu[cj].copy_(self.tmp_dg_w2s_out, non_blocking=True)  # type: ignore[arg-type]
+                torch.index_select(self.tmp_w2s.view(torch.uint8).reshape(-1), 0, bij["trt_to_dg_w2s"], out=dg_w2s_hi)  # type: ignore[union-attr]
+            else:
+                # 4 in-place tensor swaps (~105 us total via 370.6 GB/s Copy Engine H2D/D2H!)
+                self.tmp_w1.copy_(hc.w1_hot[hi], non_blocking=True)
+                hc.w1_hot[hi].copy_(cw1_cpu[cj], non_blocking=True)
+                cw1_cpu[cj].copy_(self.tmp_w1, non_blocking=True)
+
+                self.tmp_w1s.copy_(hc.w1s_hot[hi], non_blocking=True)  # type: ignore[union-attr]
+                hc.w1s_hot[hi].copy_(cw1s_cpu[cj], non_blocking=True)
+                cw1s_cpu[cj].copy_(self.tmp_w1s, non_blocking=True)  # type: ignore[arg-type]
+
+                self.tmp_w2.copy_(hc.w2_hot[hi], non_blocking=True)  # type: ignore[union-attr]
+                hc.w2_hot[hi].copy_(cw2_cpu[cj], non_blocking=True)
+                cw2_cpu[cj].copy_(self.tmp_w2, non_blocking=True)  # type: ignore[arg-type]
+
+                self.tmp_w2s.copy_(hc.w2s_hot[hi], non_blocking=True)  # type: ignore[union-attr]
+                hc.w2s_hot[hi].copy_(cw2s_cpu[cj], non_blocking=True)
+                cw2s_cpu[cj].copy_(self.tmp_w2s, non_blocking=True)  # type: ignore[arg-type]
 
             # Also swap any optional per-expert biases/clamps/alphas if present
             self._swap_opt_slot(hc.w1_bias_hot, hc.w1_bias_cold, hi, cj)
@@ -379,7 +595,10 @@ class DynamicExpertCacheManager:
 
             self.last_swap_snap[lidx, expected_ce] = self.snap_count
             self.last_swap_snap[lidx, expected_he] = self.snap_count
+            self.last_swap_step[lidx, expected_he] = self.step_count
+            self.last_swap_step[lidx, expected_ce] = self.step_count
             dirty_layers.add(lidx)
+            swapped_slots.append((lidx, cj))
             if self.comp_pack_fn is not None and hc.comp_w1_cpu is not None and hc.comp_w2_cpu is not None:
                 repack_jobs.append((hc, cj))
             swapped += 1
@@ -393,8 +612,11 @@ class DynamicExpertCacheManager:
                 row = self.inv_ring_pinned[ring_slot, lidx]
                 row.copy_(torch.tensor(self.inv_perm[lidx], dtype=torch.int32))
                 hc.inv_perm_padded.copy_(row, non_blocking=True)
-                if self.on_layer_swapped is not None:
+                if self.on_slot_swapped is None and self.on_layer_swapped is not None:
                     self.on_layer_swapped(lidx)
+            if self.on_slot_swapped is not None:
+                for lidx_s, cj_s in swapped_slots:
+                    self.on_slot_swapped(lidx_s, cj_s)
 
             if repack_jobs and self.comp_pack_fn is not None and self.comp_n2c_arr is not None:
                 if is_cuda and main_s is not None:
@@ -430,7 +652,7 @@ class DynamicExpertCacheManager:
                 )
         return swapped
 
-    def on_step_boundary(self, dbuf: Any | None = None) -> int:
+    def on_step_boundary(self, dbuf: Any | None = None, live_m: int = 0) -> int:
         """Called once per engine step BEFORE forward/CUDA-graph replay on main_stream.
 
         100% non-blocking (ZERO cudaStreamSynchronize):
@@ -445,34 +667,77 @@ class DynamicExpertCacheManager:
             return 0
 
         self.step_count += 1
+        frozen_by_step = bool(self.cfg.freeze_after_step > 0 and self.step_count >= self.cfg.freeze_after_step)
+        if frozen_by_step and not self._prof_freeze_logged:
+            self._prof_freeze_logged = True
+            self.pending_swaps.clear()
+            print(
+                f"[dsv41-dyn-cache] FROZEN at step={self.step_count} (total_swaps={self.total_swaps}, "
+                f"dump_profile={'ON' if self.cfg.dump_profile_json else 'OFF'})",
+                flush=True,
+            )
+        if frozen_by_step and not self.cfg.dump_profile_json:
+            return 0
+        if self.cfg.max_total_swaps > 0 and self.total_swaps >= self.cfg.max_total_swaps and not self.cfg.dump_profile_json:
+            return 0
+        is_low_m = bool(self.cfg.min_m > 0 and live_m > 0 and live_m < self.cfg.min_m)
+        if is_low_m:
+            self._window_saw_low_m = True
+            if self.pending_swaps:
+                self.pending_swaps.clear()
 
         # 1. Harvest previous async snapshot if ready (non-blocking query!)
         if self.snap_pending:
             ready = (self.snap_event is None) or self.snap_event.query()
             if ready:
                 self.snap_pending = False
-                self._process_snapshot()
+                if not self._snap_was_low_m and not is_low_m:
+                    self._process_snapshot()
 
-        # 2. Drain rate-limited swaps on main_stream (fast-start converges domain in <0.5s!)
-        budget = (
-            self.cfg.fast_start_swaps_per_step
-            if self.step_count <= self.cfg.fast_start_steps
-            else self.cfg.max_swaps_per_step
-        )
-        swapped = self._execute_swaps(budget, dbuf)
+        # 2. Drain rate-limited swaps on main_stream (skip during low-M drain or after freeze!)
+        swapped = 0
+        if not is_low_m and not frozen_by_step and not (self.cfg.max_total_swaps > 0 and self.total_swaps >= self.cfg.max_total_swaps):
+            base_budget = (
+                self.cfg.late_max_swaps_per_step
+                if (self.cfg.late_adapt and self._late_active)
+                else self.cfg.max_swaps_per_step
+            )
+            budget = (
+                self.cfg.fast_start_swaps_per_step
+                if self.step_count <= self.cfg.fast_start_steps
+                else base_budget
+            )
+            if self.cfg.max_total_swaps > 0:
+                budget = min(budget, max(0, self.cfg.max_total_swaps - self.total_swaps))
+            swapped = self._execute_swaps(budget, dbuf)
 
         # 3. Kick off next async snapshot on poll boundary (if none currently in flight)
+        base_poll = (
+            self.cfg.late_poll_interval
+            if (self.cfg.late_adapt and self._late_active)
+            else self.cfg.poll_interval
+        )
         poll = (
             self.cfg.fast_start_poll
             if self.step_count <= self.cfg.fast_start_steps
-            else self.cfg.poll_interval
+            else base_poll
         )
         if not self.snap_pending and (self.step_count % poll == 0):
-            self.counts_cpu_pinned.copy_(self.counts_gpu, non_blocking=True)
-            self.counts_gpu.zero_()
-            if self.snap_event is not None:
-                self.snap_event.record(torch.cuda.current_stream(self.device))
-            self.snap_pending = True
+            if self._window_saw_low_m:
+                # Discard drain counts & union prev_seen cleanly without polluting full-batch EMA!
+                self.counts_gpu.zero_()
+                self.prev_seen_gpu.zero_()
+                self._window_saw_low_m = False
+                self._last_snap_step = self.step_count
+            else:
+                self._snap_window_steps = max(1, self.step_count - self._last_snap_step)
+                self._last_snap_step = self.step_count
+                self.counts_cpu_pinned.copy_(self.counts_gpu, non_blocking=True)
+                self.counts_gpu.zero_()
+                if self.snap_event is not None:
+                    self.snap_event.record(torch.cuda.current_stream(self.device))
+                self._snap_was_low_m = False
+                self.snap_pending = True
 
         return swapped
 
